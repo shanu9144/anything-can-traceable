@@ -35,6 +35,21 @@ temperature = 0.2
 request_budget = 80
 reasoning_effort = ""
 
+[generation]
+profile = "constrained"
+deadline_seconds = 3600
+model_request_budget = 24
+
+[mutation]
+enabled = true
+required_for_publication = false
+attempts = 8
+min_score = 0.60
+timeout_seconds = 900
+
+[publication]
+require_semantic_audit = true
+
 [auditor]
 # Explicit same-model mode is a prototype fallback; results are labelled SAME_MODEL, never cross-model.
 enabled = true
@@ -46,3 +61,4 @@ timeout = 600
 retry_limit = 1
 max_context_size = 12000
 require_distinct_model = false
+evaluation_mode = "per_dimension"

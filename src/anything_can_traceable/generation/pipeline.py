@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,10 +26,12 @@ from ..llm.schemas import SchemaError
 from ..packaging import TaskSpec, baseline_from_run, build_package, package_snapshot, validate_package
 from ..verification.verifier import verify_task
 from . import discovery, novelty, specification, test_generator
-from .models import (BLOCKED, BROKEN_COLLECTION, ENVIRONMENT_FAILURE, FEATURE_EXISTS, MECHANICAL_PASS,
+from .models import (BLOCKED, BROKEN_COLLECTION, ENVIRONMENT_FAILURE, FEATURE_EXISTS, MECHANICAL_PASS, MUTATION_FAIL,
+                     MUTATION_PENDING,
                      MECHANICAL_RUNNING, ORACLE_FAILURE, PACKAGED, PATCH_FAILURE, PENDING_AUDIT, REGRESSION_FAILURE,
                      REJECTED, REPAIR_PENDING, SCREENED, SOLUTION_GENERATED, SPECIFIED, STRUCTURED_RESPONSE, TERMINAL,
-                     TESTS_GENERATED, Candidate, mark_mechanical, route_mechanical_failure, sha256_json, transition)
+                     TESTS_GENERATED, Candidate, apply_audit_result, mark_mechanical, route_mechanical_failure,
+                     sha256_json, transition)
 from .sandbox import Sandbox, SandboxError, baseline_image
 from .solution_generator import EditError, Workspace, generate_edits, source_excerpts
 
@@ -38,20 +40,76 @@ EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_INCOMPLETE = 0, 1, 2, 3
 
 @dataclass
 class GenerationSettings:
+    profile: str = "constrained"
+    config_path: str = "configs/click-8.5.1.toml"
+    max_complexity: str = "low"
     count: int = 1
     pool_size: int = 8
     per_area: int = 2
     max_candidates: int = 4
     repair_limit: int = 2
     context_chars: int = 9000
+    max_changed_files: int = 3
+    max_implementation_bytes: int = 24000
+    output_token_budget: int = 4000
+    model_request_budget: int = 40
+    deadline_seconds: int = 7200
     cleanup_containers: bool = False
+
+
+PROFILE_DEFAULTS = {
+    "constrained": {"max_complexity": "low", "pool_size": 4, "per_area": 1, "max_candidates": 2, "repair_limit": 1,
+                    "context_chars": 5000, "max_changed_files": 2, "max_implementation_bytes": 12000,
+                    "output_token_budget": 2500, "model_request_budget": 24, "deadline_seconds": 3600},
+    "standard": {"max_complexity": "medium", "pool_size": 8, "per_area": 2, "max_candidates": 4, "repair_limit": 2,
+                 "context_chars": 9000, "max_changed_files": 3, "max_implementation_bytes": 24000,
+                 "output_token_budget": 4000, "model_request_budget": 60, "deadline_seconds": 7200},
+    "advanced": {"max_complexity": "high", "pool_size": 12, "per_area": 2, "max_candidates": 8, "repair_limit": 3,
+                 "context_chars": 12000, "max_changed_files": 5, "max_implementation_bytes": 40000,
+                 "output_token_budget": 8000, "model_request_budget": 100, "deadline_seconds": 14400},
+}
+
+
+def generation_settings(cfg: Config, profile: str | None = None) -> GenerationSettings:
+    raw = cfg.extensions.get("generation", {})
+    if not isinstance(raw, dict):
+        raise ValueError("[generation] must be a TOML table")
+    selected = profile or raw.get("profile", "constrained")
+    if selected not in PROFILE_DEFAULTS:
+        raise ValueError(f"unknown generation profile {selected!r}; choose {', '.join(PROFILE_DEFAULTS)}")
+    values = {"profile": selected, **PROFILE_DEFAULTS[selected]}
+    overrides = raw.get("profiles", {}).get(selected, {}) if isinstance(raw.get("profiles", {}), dict) else {}
+    allowed = set(values) - {"profile"}
+    if not isinstance(overrides, dict) or set(overrides) - allowed:
+        raise ValueError(f"invalid generation profile overrides: {sorted(set(overrides) - allowed) if isinstance(overrides, dict) else overrides}")
+    for key, value in overrides.items():
+        if key == "max_complexity":
+            if value not in ("low", "medium", "high"):
+                raise ValueError(f"generation.profiles.{selected}.max_complexity must be low, medium, or high")
+        elif not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ValueError(f"generation.profiles.{selected}.{key} must be a positive integer")
+        values[key] = value
+    for key in ("max_candidates", "repair_limit", "context_chars", "max_changed_files", "max_implementation_bytes",
+                "output_token_budget", "model_request_budget", "deadline_seconds"):
+        if key in raw and key in allowed:
+            value = raw[key]
+            if not isinstance(value, int) or isinstance(value, bool) or value < (0 if key == "repair_limit" else 1):
+                raise ValueError(f"generation.{key} has an invalid value")
+            values[key] = value
+    if "max_complexity" in raw:
+        if raw["max_complexity"] not in ("low", "medium", "high"):
+            raise ValueError("generation.max_complexity must be low, medium, or high")
+        values["max_complexity"] = raw["max_complexity"]
+    return GenerationSettings(**values)
 
 
 class GenerationRun:
     def __init__(self, cfg: Config, rec: RunRecorder, client, settings: GenerationSettings):
-        self.cfg, self.rec, self.client, self.s = cfg, rec, client, settings
+        self.cfg, self.rec, self.raw_client, self.s = cfg, rec, client, settings
         self.calls = 0
         client.sink = self._record_call
+        self.deadline = time.monotonic() + settings.deadline_seconds
+        self.client = _DeadlineClient(client, self.deadline)
         artifact_dir, self.intel_key = load_intelligence(cfg)
         self.intel = Intelligence(artifact_dir, cfg.repository_path)
         self.intel_manifest_sha256 = sha256_file(artifact_dir / "manifest.json")
@@ -88,8 +146,16 @@ class GenerationRun:
 
     # ------------------------------------------------------------- run setup
     def record_setup(self, resumed_from: str | None) -> None:
+        command = ["python", "-m", "anything_can_traceable", "generate", "--config", self.s.config_path,
+                   "--profile", self.s.profile, "--count", str(self.s.count), "--pool-size", str(self.s.pool_size),
+                   "--max-candidates", str(self.s.max_candidates), "--repair-limit", str(self.s.repair_limit),
+                   "--deadline-seconds", str(self.s.deadline_seconds),
+                   "--model-request-budget", str(self.s.model_request_budget)]
+        if resumed_from:
+            command += ["--resume", f"runs/{resumed_from}"]
         self.rec.write_json("run_config.json", {**self.cfg.to_json(), "command": "generate",
-                                                "resumed_from": resumed_from})
+                                                "resumed_from": resumed_from,
+                                                "reproduction_command": command})
         up = self.intel.upstream
         self.rec.write_json("generation/config.json", {
             "settings": self.s.__dict__, "llm": self.client.describe(), "baseline_commit": self.baseline.base_commit,
@@ -98,7 +164,7 @@ class GenerationRun:
                 self.intel_manifest_sha256, "pass_to_pass_count": len(self.baseline.passed_test_ids)})
         try:
             image = baseline_image(self.cfg.baseline_run)
-            self.sandbox = Sandbox(image)
+            self.sandbox = Sandbox(image, deadline=self.deadline)
             probe = self.sandbox.network_probe()
         except SandboxError as exc:
             probe = {"error": str(exc)}
@@ -125,16 +191,20 @@ class GenerationRun:
                     known.append(json.loads(line))
         return known
 
-    def _register(self, cand: Candidate) -> None:
+    def _register(self, cand: Candidate, status: str | None = None) -> None:
         registry = Path(self.cfg.intelligence_cache_dir).parent / "generation" / "registry.jsonl"
         registry.parent.mkdir(parents=True, exist_ok=True)
         entry = {k: cand.proposal[k] for k in ("title", "proposed_behaviour", "public_api_changes")}
-        entry.update(task_id=cand.task_id, run=self.rec.run_id, verification_runs=cand.verification_runs)
+        entry.update(task_id=cand.task_id, run=self.rec.run_id, verification_runs=cand.verification_runs,
+                     candidate_id=cand.id, state=status or cand.state, development_fixture=False,
+                     revision=cand.revision, spec_sha256=cand.spec_sha256)
         with open(registry, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
 
     # ------------------------------------------------------------- discovery
     def discover_and_screen(self) -> None:
+        if time.monotonic() >= self.deadline:
+            raise LLMError("generation execution deadline reached before discovery", "budget")
         print(f"[discovery] pool size {self.s.pool_size}")
         known = self.known_tasks()
 
@@ -148,7 +218,8 @@ class GenerationRun:
             if any(c.id == cand.id for c in self.candidates):
                 continue
             self.candidates.append(cand)
-            problems, refs = discovery.validate_candidate(proposal, self.intel, self.inventory_paths)
+            problems, refs = discovery.validate_candidate(proposal, self.intel, self.inventory_paths,
+                                                          self.s.max_complexity)
             cand.notes["validated_source_references"] = refs
             screening = novelty.deterministic_checks(proposal, self.intel, accepted_props, known)
             self.rec.write_json(f"generation/candidates/{cand.id}/screening.json",
@@ -314,8 +385,10 @@ class GenerationRun:
         try:
             ws = Workspace.create(self.cfg.repository_path, self.baseline.base_commit, ws_root / "repo")
             try:
-                ws.apply(reply["edits"])
-                patch, changed = ws.diff()
+                ws.apply(reply["edits"], max_changed_files=self.s.max_changed_files,
+                         max_implementation_bytes=self.s.max_implementation_bytes)
+                patch, changed = ws.diff(max_changed_files=self.s.max_changed_files,
+                                         max_implementation_bytes=self.s.max_implementation_bytes)
             except EditError as exc:
                 self.rec.write_json(f"{adir}/result.json", {"ok": False, "category": PATCH_FAILURE, "error": str(exc)})
                 return {"ok": False, "category": PATCH_FAILURE, "disclosed": [],
@@ -386,35 +459,154 @@ class GenerationRun:
             "manifest_ok": verify_manifest(vrec.root).ok})
         self._event(mark_mechanical(cand, verdict))
         if cand.state == MECHANICAL_PASS:
-            self._move(cand, PENDING_AUDIT, "mechanical pass; independent AI audit not yet performed")
             self._register(cand)
+            from ..verification.mutation import execute_mutation_run, mutation_settings
+            mutation_cfg = mutation_settings(self.cfg)
+            mutation_enabled = mutation_cfg["enabled"]
+            mutation_result = None
+            if mutation_enabled:
+                self._move(cand, MUTATION_PENDING, "mechanical pass; configured mutation checks start")
+                try:
+                    required = mutation_cfg["required_for_publication"]
+                    mutation_code, mutation_dir, mutation_result = execute_mutation_run(
+                        self.cfg, vrec.root, attempts=mutation_cfg["attempts"], required=required,
+                        min_score=mutation_cfg["min_score"], deadline=self.deadline)
+                    if not verify_manifest(mutation_dir).ok or not mutation_result.get("source_unchanged"):
+                        raise RuntimeError("mutation evidence failed integrity or source-preservation checks")
+                    cand.notes["mutation_run"] = mutation_dir.name
+                    cand.notes["mutation_status"] = mutation_result.get("status")
+                    self.rec.write_json(f"{cdir}/mutation_reference.json", {
+                        "mutation_run": mutation_dir.name, "summary": mutation_result,
+                        "manifest_ok": verify_manifest(mutation_dir).ok})
+                    if required and mutation_result.get("status") != "PASS":
+                        self._move(cand, MUTATION_FAIL, "mandatory mutation quality policy did not pass",
+                                   mutation_run=mutation_dir.name)
+                        return
+                    if mutation_code != 0 and mutation_result.get("status") != "FAIL":
+                        raise RuntimeError("mutation runner failed before it could record a classified result")
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self._move(cand, BLOCKED, f"mutation environment/evidence failure: {exc}")
+                    return
+            self._move(cand, PENDING_AUDIT, "mechanical pass; semantic audit is next")
+            if not mutation_enabled:
+                cand.notes["mutation_status"] = "NOT_CONFIGURED"
+            audit_cfg = self.cfg.extensions.get("auditor", {})
+            if isinstance(audit_cfg, dict) and audit_cfg.get("enabled", False):
+                self._run_audit(cand, vrec.root)
             return
         state, category = route_mechanical_failure(verdict)
         self._move(cand, state, f"{category}: failed/unresolved gates "
                                 f"{sorted(set(verdict.get('failed_gates', [])) | set(verdict.get('unresolved_gates', [])))}"
                                 " (sandbox pre-checks had passed; not auto-repaired after packaging)")
 
+    def _run_audit(self, cand: Candidate, verification_run: Path) -> dict | None:
+        from ..audit import execute_audit
+        cdir = self._cdir(cand)
+        try:
+            audit_code, audit_dir, audit_result = execute_audit(self.cfg, verification_run)
+            audit_sealed = verify_manifest(audit_dir).ok
+            self.rec.write_json(f"{cdir}/audit_reference.json", {
+                "audit_run": audit_dir.name, "decision": audit_result.get("decision"),
+                "manifest_ok": audit_sealed, "audit_exit_code": audit_code,
+                "source_unchanged": audit_result.get("source_unchanged")})
+            cand.notes["audit_run"] = audit_dir.name
+            cand.notes["audit_decision"] = audit_result.get("decision")
+            if audit_code == 0 and audit_sealed and audit_result.get("source_unchanged") and \
+                    audit_result.get("decision") in ("VERIFIED", "REJECTED_SEMANTIC", "REJECTED_MECHANICAL"):
+                event = apply_audit_result(cand, {**audit_result, "audit_run": audit_dir.name})
+                if event:
+                    self._event(event)
+            self._register(cand, status=cand.state)
+            return audit_result
+        except (OSError, ValueError, RuntimeError) as exc:
+            cand.notes["audit_error"] = str(exc)
+            self.rec.event("automatic_audit_pending", task_id=cand.task_id, error=str(exc))
+            return None
+
+    def _materialize_previous_candidates(self) -> None:
+        """Copy only package/evidence references from sealed earlier runs into this new run."""
+        for cand in self.candidates:
+            if not cand.task_id or not cand.verification_runs:
+                continue
+            verification_id = cand.verification_runs[-1]
+            vroot = Path(self.cfg.runs_dir) / verification_id
+            if not verify_manifest(vroot).ok:
+                self.rec.event("resume_source_integrity_error", candidate=cand.id,
+                               verification_run=verification_id)
+                continue
+            task_source = vroot / "tasks" / cand.task_id
+            if task_source.is_dir():
+                target = self.rec.root / "tasks" / cand.task_id
+                if not target.exists():
+                    shutil.copytree(task_source, target)
+                if package_snapshot(target)["digest"] != cand.package_digest:
+                    raise RuntimeError(f"resumed task {cand.task_id} package digest changed")
+            verdict_file = next(iter((vroot / "verification").glob("*/verdict.json")), None)
+            verdict = json.loads(verdict_file.read_text(encoding="utf-8")) if verdict_file else {}
+            cdir = self._cdir(cand)
+            self.rec.write_json(f"{cdir}/verification_reference.json", {
+                "verification_run": verification_id, "verdict": verdict,
+                "manifest_ok": True, "resumed_reference": True})
+            mutation_id = cand.notes.get("mutation_run")
+            if mutation_id:
+                mroot = Path(self.cfg.runs_dir) / mutation_id
+                if verify_manifest(mroot).ok:
+                    self.rec.write_json(f"{cdir}/mutation_reference.json", {
+                        "mutation_run": mutation_id, "manifest_ok": True, "resumed_reference": True})
+            audit_id = cand.notes.get("audit_run")
+            if audit_id:
+                aroot = Path(self.cfg.runs_dir) / audit_id
+                result = json.loads((aroot / "audit/result.json").read_text(encoding="utf-8")) \
+                    if verify_manifest(aroot).ok else {}
+                self.rec.write_json(f"{cdir}/audit_reference.json", {"audit_run": audit_id,
+                    "decision": result.get("decision"), "manifest_ok": bool(result),
+                    "resumed_reference": True})
+
     # ------------------------------------------------------------- main loop
     def run(self) -> int:
-        passed = lambda: [c for c in self.candidates if c.state == PENDING_AUDIT]  # noqa: E731
+        verified = lambda: [c for c in self.candidates if c.state == "VERIFIED"]  # noqa: E731
+        if not hasattr(self, "deadline"):
+            self.deadline = time.monotonic() + self.s.deadline_seconds
         try:
-            if not any(c.state == SCREENED for c in self.candidates) and len(passed()) < self.s.count:
-                self.discover_and_screen()
-            # This is a per-invocation limit. Historical attempts from a resumed run do not consume it.
+            self._materialize_previous_candidates()
+            auditor_cfg = getattr(self.cfg, "extensions", {}).get("auditor", {})
+            if isinstance(auditor_cfg, dict) and auditor_cfg.get("enabled", False):
+                for cand in self.candidates:
+                    if cand.state == PENDING_AUDIT and cand.verification_runs:
+                        self._run_audit(cand, Path(self.cfg.runs_dir) / cand.verification_runs[-1])
             attempted = 0
-            for cand in self.ordered_queue():
-                if len(passed()) >= self.s.count or attempted >= self.s.max_candidates:
+            while len(verified()) < self.s.count and attempted < self.s.max_candidates:
+                if time.monotonic() >= self.deadline:
+                    self.rec.event("execution_deadline_reached", deadline_seconds=self.s.deadline_seconds)
                     break
-                attempted += 1
-                print(f"[candidate {attempted}/{self.s.max_candidates}] {cand.id}: {cand.proposal['title']}")
-                try:
-                    self.process(cand)
-                except LLMError as exc:
-                    if exc.category == "budget":
-                        raise
-                    self._move(cand, REJECTED, f"{STRUCTURED_RESPONSE}: {exc}")
-                except SandboxError as exc:
-                    self._move(cand, BLOCKED, f"{ENVIRONMENT_FAILURE}: {exc}")
+                queue = self.ordered_queue()
+                if not queue:
+                    before = len(self.candidates)
+                    self.discover_and_screen()
+                    queue = self.ordered_queue()
+                    if not queue and len(self.candidates) == before:
+                        break
+                    if not queue:
+                        continue
+                for cand in queue:
+                    if len(verified()) >= self.s.count or attempted >= self.s.max_candidates:
+                        break
+                    if time.monotonic() >= self.deadline:
+                        self.rec.event("execution_deadline_reached", deadline_seconds=self.s.deadline_seconds)
+                        break
+                    attempted += 1
+                    cand.notes["attempted"] = True
+                    self.rec.event("candidate_processing_started", candidate=cand.id, revision=cand.revision)
+                    self._save_state()
+                    print(f"[candidate {attempted}/{self.s.max_candidates}] {cand.id}: {cand.proposal['title']}")
+                    try:
+                        self.process(cand)
+                    except LLMError as exc:
+                        if exc.category == "budget":
+                            raise
+                        self._move(cand, REJECTED, f"{STRUCTURED_RESPONSE}: {exc}")
+                    except SandboxError as exc:
+                        self._move(cand, BLOCKED, f"{ENVIRONMENT_FAILURE}: {exc}")
         except LLMError as exc:
             self.rec.event("budget_exhausted", error=str(exc))
             print(f"[budget] {exc}")
@@ -423,8 +615,11 @@ class GenerationRun:
         return self.finish()
 
     def finish(self) -> int:
-        accepted = [c for c in self.candidates if c.state == PENDING_AUDIT]
-        complete = len(accepted) >= self.s.count
+        mechanically_passing = [c for c in self.candidates if any(e.get("to") == MECHANICAL_PASS for e in c.history)]
+        verified = [c for c in self.candidates if c.state == "VERIFIED"]
+        pending = [c for c in self.candidates if c.state == PENDING_AUDIT]
+        accepted = verified
+        complete = len(verified) >= self.s.count
         usage = {"requests": self.client.requests_made}
         totals: dict[str, int] = {}
         for path in sorted((self.rec.root / "generation" / "llm-calls").glob("*.json")):
@@ -436,19 +631,28 @@ class GenerationRun:
         usage.update(totals)
         summary = {
             "run_id": self.rec.run_id, "command": "generate", "requested": self.s.count, "achieved": len(accepted),
+            "counts": {"attempted_candidates": sum(bool(c.notes.get("attempted")) for c in self.candidates),
+                       "mechanically_passing_tasks": len(mechanically_passing), "verified_tasks": len(verified),
+                       "pending_audits": len(pending),
+                       "rejected_candidates": sum(c.state in (REJECTED, MUTATION_FAIL) for c in self.candidates),
+                       "blocked_candidates": sum(c.state == BLOCKED for c in self.candidates)},
             "status": "complete" if complete else "incomplete", "baseline_commit": self.baseline.base_commit,
             "upstream_sha": self.intel.upstream.get("sha"), "model": self.client.describe()["model"],
             "llm_usage": usage,
             "candidates": {c.id: {"state": c.state, "capability": c.capability, "title": c.proposal["title"],
                                   "task_id": c.task_id, "verification_runs": c.verification_runs,
                                   "rejection": c.rejection, "repairs": len(c.repairs)} for c in self.candidates},
-            "accepted_tasks": [{"task_id": c.task_id, "status": "MECHANICAL_PASS / PENDING_AUDIT",
-                                "verification_runs": c.verification_runs} for c in accepted],
-            "note": "PENDING_AUDIT means mechanically verified only; no independent AI audit has been performed."}
+            "accepted_tasks": [{"task_id": c.task_id, "status": c.state,
+                                "verification_runs": c.verification_runs,
+                                "audit_run": c.notes.get("audit_run"),
+                                "mutation_status": c.notes.get("mutation_status")} for c in accepted],
+            "pending_tasks": [{"task_id": c.task_id, "state": c.state, "audit_run": c.notes.get("audit_run")}
+                              for c in pending],
+            "note": "requested/achieved count refers only to automatically generated VERIFIED tasks; fixtures excluded."}
         self.rec.write_json("summary.json", summary)
         self.rec.finalize()
         ok = verify_manifest(self.rec.root).ok
-        print(f"[generate] {summary['status']}: {len(accepted)}/{self.s.count} mechanically passing task(s); "
+        print(f"[generate] {summary['status']}: {len(verified)}/{self.s.count} fully verified task(s); "
               f"evidence manifest {'verified' if ok else 'FAILED'}: {self.rec.root}")
         if self.s.cleanup_containers:
             self.cleanup()
@@ -467,13 +671,36 @@ class GenerationRun:
                 print(f"[cleanup] removed {len(ids)} container(s) for {cand.task_id}")
 
 
+class _DeadlineClient:
+    """Clamp each provider call and retry count to the remaining overall run budget."""
+    def __init__(self, client, deadline: float):
+        self._client, self.deadline = client, deadline
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def complete_json(self, *args, **kwargs):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise LLMError("generation execution deadline reached", "budget")
+        original = self._client.settings
+        per_call = max(1, min(original.timeout_seconds, int(remaining)))
+        attempts = max(1, int(remaining // (per_call + 2)))
+        self._client.settings = replace(original, timeout_seconds=per_call,
+                                         max_retries=min(original.max_retries, attempts - 1))
+        try:
+            return self._client.complete_json(*args, **kwargs)
+        finally:
+            self._client.settings = original
+
+
 def load_previous(run_dir: Path, *, revisit_rejected: bool = False) -> tuple[list[Candidate], GenerationSettings]:
     state = json.loads((Path(run_dir) / "generation" / "state.json").read_text(encoding="utf-8"))
     settings = GenerationSettings(**state["settings"])
     candidates = []
     for data in state["candidates"]:
         cand = Candidate.from_json(data)
-        was_rejected = cand.state == REJECTED
+        was_rejected = cand.state in (REJECTED, "REJECTED_SEMANTIC", "REJECTED_MECHANICAL", MUTATION_FAIL)
         should_restart = cand.state not in TERMINAL and cand.state != SCREENED
         should_restart = should_restart or (revisit_rejected and was_rejected)
         if should_restart:

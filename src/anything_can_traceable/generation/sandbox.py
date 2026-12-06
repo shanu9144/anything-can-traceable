@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,16 +41,22 @@ def baseline_image(baseline_run: Path) -> str:
 
 
 class Sandbox:
-    def __init__(self, image: str, timeout: int = 900):
-        self.image, self.timeout = image, timeout
+    def __init__(self, image: str, timeout: int = 900, deadline: float | None = None):
+        self.image, self.timeout, self.deadline = image, timeout, deadline
 
     def _run(self, mounts: list[tuple[Path, str, bool]], command: list[str], workdir: str | None = None):
+        timeout = self.timeout
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise SandboxError("generation execution deadline reached")
+            timeout = max(1, min(timeout, int(remaining)))
         args = ["docker", "run", "--rm", *SANDBOX_FLAGS]
         for host, target, readonly in mounts:
             args += ["-v", f"{Path(host).resolve()}:{target}{':ro' if readonly else ''}"]
         if workdir:
             args += ["-w", workdir]
-        return run_command([*args, self.image, *command], timeout=self.timeout, env={
+        return run_command([*args, self.image, *command], timeout=timeout, env={
             k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT",
                                                          "DOCKER_CONFIG", "XDG_RUNTIME_DIR")})
 

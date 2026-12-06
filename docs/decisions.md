@@ -147,3 +147,23 @@ REJECTED records stay as they are; the candidates were not revived.
 The gateway catalogue mapped the old particle model and supported `gpt-6-luna`, but its smoke call returned HTTP 402
 `card_required` before inference. Per the user's instruction, no retry was attempted and the project returned to
 OpenRouter's `openrouter/free` router. The smoke succeeded with `usage.cost=0`.
+
+## D33: Requested generation count means fully verified tasks
+The CLI `generate --count N` completes only when N automatically generated candidates reach `VERIFIED`. Mechanical
+passes, pending audits, rejected candidates, and development fixtures have separate counts. A budget-limited run is
+sealed as incomplete and can be resumed.
+
+## D34: Mutation testing is an additional acceptance policy
+AST mutations are targeted to changed implementation lines and run in the existing Docker sandbox. Mutation score
+is `KILLED / (KILLED + SURVIVED)`; invalid, unresolved, timeout, and environment-error mutants do not enter the
+denominator. Mutation remains distinct from G01–G18 and is only a publication prerequisite when configured as
+required.
+
+## D35: Reports and exports consume sealed evidence
+Reporting reads and verifies source manifests, records run IDs and manifest hashes, and writes a separate sealed
+report run. Publication revalidates package identity and every configured mandatory evidence gate, then exports only
+generated `VERIFIED` packages. Fixtures and pending work are excluded.
+
+## D36: WSL owns execution artifacts
+The Windows checkout is the editable source; WSL owns the runtime environment, baseline/repository clones, caches,
+and run evidence. `scripts/wsl.sh` syncs code without deleting or replacing WSL-owned data or credentials.

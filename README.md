@@ -1,41 +1,48 @@
-﻿# Anything Can Traceable
+# Anything Can Traceable
 
-A traceable coding-task factory for the Innodata AI Hackathon, Track 1. It targets [Click](https://github.com/pallets/click) and packages tasks for Harbor 0.25.x.
+Anything Can Traceable is a traceable coding-task factory for the Innodata AI Hackathon, Track 1. It targets Click
+8.5.1 and packages benchmark tasks for Harbor 0.25.x. The project combines repository intelligence, model-assisted
+task generation, isolated test runs, Harbor verification, semantic review, mutation analysis, and sealed evidence.
 
-## Prototype status
+## Current status
 
-Phases 0–4 are implemented. Phase 4 adds a standalone, read-only semantic auditor. The prototype has not yet met the final generation target: no automatically generated task has passed mechanical verification, and five valid generated tasks remain outstanding.
+The Phase 5 workflow is implemented in the repository. Production acceptance is still open: no generated task has
+yet passed the complete mechanical, mutation, and semantic acceptance path, so there are no generated tasks eligible
+for publication. Historical fixture results below are infrastructure demonstrations and do not count as submissions.
 
-| Demonstration | Recorded result |
+| Evidence | Recorded result |
 |---|---|
 | Click 8.5.1 baseline | Verified at `cf19179e8e2fd54c601378cec9e0d21bb12b6fb1` |
-| Positive development fixture | `MECHANICAL_PASS`; NOP 0.0, Oracle 1.0; all G01–G18 pass |
-| Negative development fixture | `MECHANICAL_FAIL`; G12 and G13 fail; audit blocked before any model request |
-| Real positive-fixture audit | `PENDING_AUDIT`; local `qwen3.5:4b` returned malformed dimension IDs twice |
-| Latest generation attempt | Incomplete: 0 of 1 requested tasks reached mechanical pass |
+| Positive development fixture | `MECHANICAL_PASS`; NOP 0.0, Oracle 1.0; G01–G18 pass |
+| Negative development fixture | `MECHANICAL_FAIL`; G12 and G13 fail; semantic audit blocked before model calls |
+| Real positive-fixture audit | `PENDING_AUDIT`; local `qwen3.5:4b` returned invalid dimension IDs |
+| Latest recorded generation attempt | 0 of 1 requested tasks passed mechanical verification |
+| Phase 5 acceptance | No generated task is yet fully `VERIFIED`; five verified, distinct tasks remain the target |
 
-The real audit used the same model identity as generation (`SAME_MODEL`) with a fresh context; it was not cross-model review. See [prototype status](docs/prototype-status.md) for run IDs, evidence paths, test results, and limitations. The system never treats fixtures as generated submissions or lets an AI audit override a mechanical failure.
+See [prototype status](docs/prototype-status.md) for run IDs, test results, and current execution limits.
 
-## What the project does
+## Workflow
 
-1. **Establishes a reproducible baseline.** Acquires a pinned upstream commit, builds an isolated container, runs its test suite, and seals the result with a SHA-256 manifest.
-2. **Builds task packages.** Uses the Harbor task format and validates package metadata, instructions, tests, and solution artifacts.
-3. **Verifies tasks mechanically.** Runs Harbor NOP and Oracle trials, reconciles per-test outcomes independently, and evaluates gates G01–G18.
-4. **Indexes repository intelligence.** Extracts deterministic source, test, documentation, and upstream signals from the verified baseline.
-5. **Generates candidate tasks.** Uses bounded model calls and isolated sandbox checks. A candidate only passes the mechanical stage through the existing verifier.
-6. **Audits eligible tasks.** Checks mechanical evidence first, then asks a model to review a bounded evidence context. Audit requests and outcomes are stored in a separate sealed run.
+1. Pin and verify the upstream baseline, then build the deterministic repository index.
+2. Discover candidate behaviours and screen them for scope, novelty, and diversity.
+3. Generate a specification, independent tests, and bounded source edits. Generated code is only executed in Docker.
+4. Build a Harbor task from the original baseline and run the complete mechanical verifier with gates G01–G18.
+5. For mechanical passes, run configured mutation checks, then the independent semantic audit.
+6. Count only fully `VERIFIED` generated tasks toward `generate --count`.
+7. Aggregate sealed evidence with `report`; export eligible packages with `publish`.
 
-For details, see [architecture](docs/architecture.md), [requirements](docs/requirements.md), and [decisions](docs/decisions.md).
+Fixtures never count as generated tasks and cannot be published. A mechanical pass is reported separately from full
+semantic acceptance. Mutation quality is an additional configured policy, separate from Harbor gates. `VERIFIED`
+requires a valid audit; publication rechecks package hashes and all configured evidence requirements.
 
 ## Requirements
 
-- Python 3.11 or newer.
-- Git.
-- Docker or Podman with Linux containers for baseline execution, sandboxing, and Harbor verification.
+- Python 3.11 or newer and Git.
+- Docker or Podman with Linux containers.
 - Harbor 0.25.x for real task verification.
-- A configured OpenAI-compatible model endpoint for generation or semantic auditing. Ollama is supported. Model calls are optional for baseline, indexing, packaging, and tests.
-
-The repository includes a [Dev Container](.devcontainer/devcontainer.json) with Python and Docker-in-Docker. On Windows, the tested Docker/Harbor workflow runs in WSL Ubuntu; use the scripts under `scripts/` to sync and invoke the WSL environment.
+- A configured OpenAI-compatible model endpoint for generation and semantic review. Ollama is supported.
+- WSL Ubuntu is the primary execution environment on Windows. The Windows checkout is synced to the WSL project
+  directory by `scripts/wsl.sh`; WSL keeps its own `.venv`, repositories, cache, and runs.
 
 ## Install
 
@@ -49,77 +56,90 @@ python -m pip install -e ".[dev,harbor]"
 cp config.example.toml config.toml
 ```
 
-On Windows PowerShell, create the environment with `py -3.13 -m venv .venv`, then install with `\.venv\Scripts\python.exe -m pip install -e ".[dev,harbor]"`.
+Configure `config.toml` with a verified Phase 0 run and your local provider. Keep API credentials in environment
+variables or an ignored `.env` file. Never place secrets in TOML, task packages, or evidence. For this Click
+prototype, `configs/click-8.5.1.toml` is preconfigured with the project baseline run and local Ollama model. It is
+intended for this checkout; a fresh checkout must establish its own baseline and update the path.
 
-Edit `config.toml` for the local repository paths, container engine, baseline run, and model settings. Keep API credentials in environment variables or an ignored `.env` file; never place secrets in TOML, task packages, or evidence. `.env.example` shows the variable names used by the prototype.
+## Commands
 
-The checked-in `configs/click-8.5.1.toml` is the project-specific prototype configuration. It references local baseline and cache paths; use `config.example.toml` to set up a fresh checkout. Repository-intelligence commands default to this project config. Pass `--config config.toml` only after setting `[verification].baseline_run` to a verified Phase 0 run in that config.
-
-## Common commands
-
-Run commands from the repository root with the project environment active:
+Run commands from the project root with the project environment active. Use the project-specific configuration for
+the Click prototype:
 
 ```bash
-# Environment check
+CONFIG=configs/click-8.5.1.toml
+
+# Check tools and container runtime
 python -m anything_can_traceable preflight --json
 
-# Establish and verify the configured upstream baseline
-python -m anything_can_traceable baseline verify --config config.toml
+# Repository intelligence
+python -m anything_can_traceable repo index --config "$CONFIG"
+python -m anything_can_traceable repo context --config "$CONFIG" --query "parameter validation" --summary
 
-# Build and validate a Harbor task package
-python -m anything_can_traceable task build --spec fixtures/dev/fixture-001/spec.toml --baseline-run runs/<baseline-run> --out build/tasks
-python -m anything_can_traceable task validate --task build/tasks/dev-fixture-001 --baseline-run runs/<baseline-run>
+# Generate one fully verified task. Profiles: constrained, standard, advanced.
+python -m anything_can_traceable generate --config "$CONFIG" --profile constrained --count 1
 
-# Verify evidence integrity
+# Continue an interrupted generation run or explicitly revisit rejected proposals
+python -m anything_can_traceable generate --config "$CONFIG" --resume runs/<generation-run-id> --count 1
+python -m anything_can_traceable generate --config "$CONFIG" --resume runs/<generation-run-id> --revisit-rejected
+
+# Run mutation analysis for a sealed mechanically passing verification run
+python -m anything_can_traceable mutate --config "$CONFIG" --run <verification-run-id>
+
+# Aggregate one or more sealed generation/verification runs
+python -m anything_can_traceable report --config "$CONFIG" --run <generation-run-id>
+
+# Verify a run's manifest and publish only fully verified generated tasks
 python -m anything_can_traceable evidence verify --run runs/<run-id>
+python -m anything_can_traceable publish --config "$CONFIG" --run <generation-run-id> --out exports/<name>
 
-# Index and inspect the verified baseline
-python -m anything_can_traceable repo index
-python -m anything_can_traceable repo inspect --symbol click.Context
-python -m anything_can_traceable repo context --query "parameter validation"
-
-# Generate candidates (completion requires a candidate to pass all existing checks)
-python -m anything_can_traceable generate --config config.toml --count 1
-
-# Semantically audit a mechanically verified run
-python -m anything_can_traceable audit --config config.toml --run runs/<verification-run>
-
-# Run unit tests
+# Run the complete unit suite
 python -m pytest -q -p no:cacheprovider
 ```
 
-The CLI is also installed as `anything-can-traceable`. Run `python -m anything_can_traceable --help` for all commands.
+The requested generation count means `VERIFIED` tasks. Candidate attempts, model requests, repairs, and total runtime
+are bounded by profile/configuration and can be overridden through CLI options. If the budget ends early, the run is
+sealed as incomplete and can be resumed. Exact options are available with `python -m anything_can_traceable --help`.
 
-### Demonstrations
+On Windows, run commands through the WSL wrapper so the checkout is synced before execution:
 
-The development fixtures exercise infrastructure and are not generated submission tasks. Build them and run the real Phase 1 integration in Linux/WSL with Docker and Harbor available:
+```powershell
+wsl.exe -d Ubuntu -e bash "./scripts/wsl.sh" python -m anything_can_traceable repo context --config configs/click-8.5.1.toml --query "parameter validation" --summary
+```
+
+If that command reports that the verified Phase 0 run is missing, check that `configs/click-8.5.1.toml` points to a
+baseline run present in the WSL-owned `runs/` directory. Run `baseline verify` in WSL to create a baseline there, then
+update the project config path. The wrapper intentionally does not overwrite WSL-owned runs or local config.
+
+## Development fixtures
+
+Fixtures exercise the infrastructure; they are not benchmark submissions. With Docker and Harbor available in WSL:
 
 ```bash
 bash scripts/phase1_integration.sh
 ```
 
-The positive fixture should pass; the deliberately incorrect Oracle fixture should fail. To audit an existing verification run:
+The positive fixture should pass and the incorrect Oracle fixture should fail. Never use fixture outcomes as generated
+task production metrics.
 
-```bash
-python -m anything_can_traceable audit --config config.toml --run runs/<verification-run>
-```
+## Evidence and security limits
 
-The command skips AI execution if the verdict, gates, package hash, baseline evidence, reconciliation, or source manifest fails eligibility. An unavailable or malformed model result stays pending.
+Every execution writes a run under `runs/<run-id>/` and seals it with `manifest.json`. Reports verify source manifests
+before aggregation and record their IDs and hashes. Reports include JSON, standalone HTML, CSV, failure analysis,
+model usage, and reproduction instructions. Missing or invalid evidence is surfaced rather than counted as a success.
 
-## Evidence and integrity
-
-Each run is written beneath `runs/<run-id>/` and sealed with a manifest. Verification runs preserve the task package, mechanical verdict, gate results, agent reconciliations, and hashes. Audit runs are separate and include the source run reference, bounded context, redacted LLM call records, structured response, decision, and their own manifest.
-
-A manifest detects changed, missing, or unexpected files. It supports traceability but does not independently prove that a recorded command executed. Model responses are untrusted input; deterministic validation and the orchestrator set the final decision.
+Generated code is treated as untrusted. It is parsed and written as text on the host, then executed in Docker
+containers with network isolation. This is not a claim of adversarial sandbox security: the Harbor verifier shares
+the agent container, and Harbor-side network isolation is configured but not independently verified. The model does
+not receive credentials or permission to run host shell commands.
 
 ## Submission hygiene
 
-Local environments, credentials, downloaded repositories, caches, generated runs, build outputs, and test artifacts are excluded by `.gitignore`. Do not commit `.env`, `config.toml`, `.venv/`, `runs/`, `repositories/`, `cache/`, or `build/`. Keep source code, tests, fixtures, scripts, example configuration, and project documentation in the submission.
+Keep source, tests, fixtures, scripts, example configuration, and documentation. Do not submit `.env`, `config.toml`,
+`.venv/`, `runs/`, `repositories/`, `cache/`, `jobs/`, or build outputs. These local artifacts are ignored by Git.
 
-## Known limitations
+## Credits
 
-- Phase 3 has not produced a generated task that passes the existing feature tests, the full 2,434-test pass-to-pass set, and Harbor NOP/Oracle verification.
-- The observed `qwen3.5:4b` generator is inconsistent at implementing Click changes. The real positive-fixture audit also returned invalid structured output, so it remains pending.
-- The current audit configuration uses the same model identity as generation. Configure a different model to demonstrate cross-model review.
-- Semantic novelty is a review signal, not proof. A `VERIFIED` audit decision does not itself publish a task.
-- The complete local test run had two Harbor package-validation failures because Harbor was not importable in that Windows environment; see [prototype status](docs/prototype-status.md).
+The evidence-gate and isolated audit design takes architectural inspiration from
+[VeriLoop](https://github.com/shangliy/VeriLoop). This project is independently implemented; no VeriLoop code was
+copied.

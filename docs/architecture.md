@@ -247,12 +247,61 @@ decision is set by the orchestrator:
 
 `VERIFIED` is an audit decision, not publication; a later publication step must still check evidence. Development
 fixtures can be audited for demonstration but are excluded from generated-task counts. The generation state machine
-has an orchestrator-owned `apply_audit_result` bridge for a future pipeline stage; the current Phase 4 command is
-standalone and does not claim that Phase 3 generation now completes auditing automatically.
+uses the orchestrator-owned `apply_audit_result` bridge after mechanical verification and any configured mandatory
+mutation policy. The standalone `audit` command remains available for existing verification runs.
 
 The configured prototype uses `qwen3.5:4b` for both generation identity and audit, so its mode is `SAME_MODEL` with a
 fresh context. Same-model review is not cross-model independence. See [prototype status](prototype-status.md) for
 the actual audit result and known response-quality limitation.
+
+## Phase 5: integrated production workflow
+
+### Generation and acceptance
+
+`generate` uses one of three bounded profiles (`constrained`, `standard`, `advanced`) for candidate pool, complexity,
+context, edit size, request budget, repairs, and deadline. These controls only bound work; all verification gates
+remain mandatory. Candidate specifications and feature tests are frozen before solution generation. Edits apply in a
+detached worktree at the verified baseline SHA, with exact unique anchors, allowed source paths, syntax parsing,
+file/byte caps, and a runtime-behaviour check. Git creates the patch from that baseline.
+
+The state machine is orchestrator-owned. A candidate must pass Harbor mechanics before mutation and audit. If
+mutation is mandatory by config, its quality policy must pass before the candidate enters audit. An unavailable,
+invalid, incomplete, or inconclusive audit leaves the candidate `PENDING_AUDIT`. Only a validated semantic pass can
+produce `VERIFIED`. The requested generation count counts `VERIFIED` candidates; mechanical passes and pending work
+are reported separately. The run is sequential and bounded, and sealed candidate state can be resumed.
+
+Deterministic duplicate screening compares behaviour and public API changes against fixtures, prior registry entries,
+and candidates in the current batch. Model-assisted novelty review is separately labelled and is not proof of
+uniqueness. Queue ordering rotates across capability areas and prefers lower-complexity candidates.
+
+### Mutation evidence
+
+`verification/mutation.py` generates AST mutants only from implementation lines touched by the frozen reference patch.
+Supported operators include comparison substitution, boolean operator substitution, condition inversion, and
+controlled primitive return changes. Mutants run through the Docker sandbox against feature tests and the baseline
+regression suite. A kill requires complete feature-test outcomes with assertion failures; skips, collection issues,
+missing results, timeouts, and environment failures cannot inflate the score. The score denominator is `KILLED +
+SURVIVED`; equivalence remains unassessed unless independently established. Mutation policy is configurable and
+reported separately from gates G01–G18.
+
+### Reports and publication
+
+`report` consumes sealed generation, verification, audit, and mutation evidence read-only. It records source run IDs,
+manifest hashes, explicit denominators, fixture exclusions, and missing evidence. Outputs are `summary.json`,
+`report.html`, `task_matrix.csv`, `failure_analysis.json`, `model_usage.json`, `sources.json`, and `reproduction.md`.
+The HTML file is standalone. A report is a derived run with its own manifest.
+
+`publish` copies only generated `VERIFIED` packages to a separate export directory. It rechecks the generation run,
+baseline, package digest, package validation, exact G01–G18 verdict, audit evidence and configured mutation policy.
+The export manifest lists task classification, hashes, source evidence, and baseline identity. Fixtures and pending
+tasks are never included.
+
+### Remaining execution boundary
+
+Task tests and mutants run in Docker with `--network none`. The code records actual sandbox probe results where
+available. Harbor's configured `no-network` mode has not been independently probed, and the verifier shares the
+agent container. This workflow does not claim adversarial isolation. WSL is the primary execution environment;
+`scripts/wsl.sh` syncs source without overwriting WSL-owned runs, repositories, local config, or environments.
 
 ## Credits
 The evidence-gate and path-isolated audit design is inspired by VeriLoop. Its ideas were the inspiration;

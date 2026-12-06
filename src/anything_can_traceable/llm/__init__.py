@@ -24,13 +24,15 @@ class AuditorConfig:
     retry_limit: int = 1
     max_context_size: int = 12000
     require_distinct_model: bool = True
+    evaluation_mode: str = "full"
     env_file: Path | None = None
 
     def settings(self) -> LLMSettings:
         return LLMSettings(provider=self.provider, base_url=self.endpoint, model=self.model,
                            auth_env_var=self.api_key_env, env_file=self.env_file,
                            timeout_seconds=self.timeout, max_retries=self.retry_limit,
-                           max_output_tokens=3000, temperature=0.0, request_budget=self.retry_limit + 1)
+                           max_output_tokens=1200 if self.evaluation_mode == "per_dimension" else 3000,
+                           temperature=0.0, request_budget=10 * (self.retry_limit + 1))
 
 
 def auditor_from_config(cfg: Config) -> AuditorConfig:
@@ -39,7 +41,7 @@ def auditor_from_config(cfg: Config) -> AuditorConfig:
         raise ConfigError("[auditor] must be a table")
     fields = {"enabled": bool, "provider": str, "model": str, "endpoint": str, "api_key_env": str,
               "timeout": int, "retry_limit": int, "max_context_size": int,
-              "require_distinct_model": bool}
+              "require_distinct_model": bool, "evaluation_mode": str}
     kwargs = {}
     for key, value in raw.items():
         if key not in fields:
@@ -50,6 +52,8 @@ def auditor_from_config(cfg: Config) -> AuditorConfig:
         kwargs[key] = value
     if kwargs.get("provider", "ollama") not in ("ollama", "openai_compatible"):
         raise ConfigError("auditor.provider must be 'ollama' or 'openai_compatible'")
+    if kwargs.get("evaluation_mode", "full") not in ("per_dimension", "full"):
+        raise ConfigError("auditor.evaluation_mode must be 'per_dimension' or 'full'")
     if not 1 <= kwargs.get("timeout", 300) <= 24 * 3600:
         raise ConfigError("auditor.timeout must be between 1 and 86400")
     if not 0 <= kwargs.get("retry_limit", 1) <= 10:

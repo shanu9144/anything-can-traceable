@@ -43,6 +43,22 @@ upstream_enabled = true
 upstream_ref = "main"
 max_context_chars = 12000
 
+[generation]
+# constrained, standard, or advanced; budgets affect resource use, never verification policy.
+profile = "constrained"
+deadline_seconds = 3600
+model_request_budget = 24
+
+[mutation]
+enabled = false
+required_for_publication = false
+attempts = 8
+min_score = 0.60
+timeout_seconds = 900
+
+[publication]
+require_semantic_audit = true
+
 [auditor]
 # Disabled until an independent reviewer is configured. Same-model mode must be explicitly allowed.
 enabled = false
@@ -54,3 +70,4 @@ timeout = 300
 retry_limit = 1
 max_context_size = 12000
 require_distinct_model = true
+evaluation_mode = "per_dimension"

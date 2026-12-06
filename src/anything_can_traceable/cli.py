@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from .baseline import EXIT_BLOCKED, EXIT_FAILED, EXIT_OK, EXIT_USAGE, verify_baseline
@@ -110,31 +111,99 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return code
 
 
-def _cmd_generate(args: argparse.Namespace) -> int:
-    from .generation import GenerationRun, GenerationSettings, load_previous
-    from .intelligence import IntelligenceError
-    from .llm import LLMClient, LLMConfigError, settings_from_config
-    from .packaging import BuildError
+def _cmd_mutate(args: argparse.Namespace) -> int:
+    from .verification.mutation import execute_mutation_run, mutation_settings
     cfg = _load_cfg(args.config)
     if cfg is None:
         return EXIT_USAGE
     try:
-        client = LLMClient(settings_from_config(cfg))
+        settings = mutation_settings(cfg)
+        attempts = args.attempts if args.attempts is not None else settings["attempts"]
+        min_score = args.min_score if args.min_score is not None else settings["min_score"]
+        code, evidence, result = execute_mutation_run(cfg, args.run, attempts=attempts,
+            required=args.required or settings["required_for_publication"], min_score=min_score)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"mutation run failed: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    print(json.dumps({"status": result.get("status"), "score": result.get("score"),
+                      "counts": result.get("counts"), "source_unchanged": result.get("source_unchanged"),
+                      "evidence_manifest_ok": result.get("evidence_manifest_ok"),
+                      "evidence": str(evidence)}, indent=2))
+    return code
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    from .reporting import ReportError, create_report
+    cfg = _load_cfg(args.config)
+    if cfg is None:
+        return EXIT_USAGE
+    try:
+        code, evidence, result = create_report(cfg, args.run)
+    except (OSError, ValueError) as exc:
+        print(f"report failed: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    print(json.dumps({**result, "evidence": str(evidence),
+                      "html": str(evidence / "report.html"),
+                      "task_matrix": str(evidence / "task_matrix.csv")}, indent=2))
+    return code
+
+
+def _cmd_publish(args: argparse.Namespace) -> int:
+    from .publishing import PublishError, publish_verified_run
+    cfg = _load_cfg(args.config)
+    if cfg is None:
+        return EXIT_USAGE
+    try:
+        out, manifest = publish_verified_run(cfg, args.run, args.out)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"publication blocked: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    print(json.dumps({"export": str(out), "manifest": str(out / "export-manifest.json"),
+                      "task_count": manifest["task_count"], "development_fixtures_included": 0}, indent=2))
+    return EXIT_OK
+
+
+def _cmd_generate(args: argparse.Namespace) -> int:
+    from .generation import GenerationRun, load_previous
+    from .generation.pipeline import generation_settings
+    from .intelligence import IntelligenceError
+    from .llm import LLMClient, LLMConfigError, settings_from_config
+    from .packaging import BuildError
+    from .verification.mutation import mutation_settings
+    cfg = _load_cfg(args.config)
+    if cfg is None:
+        return EXIT_USAGE
+    previous, resumed_from = [], None
+    try:
+        settings = generation_settings(cfg, args.profile)
+        mutation_settings(cfg)
+    except ValueError as exc:
+        print(f"generation profile invalid: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    settings.config_path = args.config
+    if args.resume:
+        previous, _ = load_previous(Path(args.resume), revisit_rejected=args.revisit_rejected)
+        resumed_from = Path(args.resume).name
+    for name in ("count", "pool_size", "max_candidates", "repair_limit", "deadline_seconds",
+                 "model_request_budget"):
+        if getattr(args, name) is not None:
+            setattr(settings, name, getattr(args, name))
+    if args.attempt_budget is not None:
+        settings.max_candidates = args.attempt_budget
+    settings.cleanup_containers = args.cleanup_containers
+    if settings.count < 1 or settings.max_candidates < 1 or not 0 <= settings.repair_limit <= 5 or \
+            settings.deadline_seconds < 1 or settings.model_request_budget < 1:
+        print("invalid --count/--max-candidates/--repair-limit", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        llm_settings = settings_from_config(cfg)
+        llm_settings = replace(llm_settings, request_budget=min(llm_settings.request_budget,
+                                                                  settings.model_request_budget),
+                               max_output_tokens=settings.output_token_budget)
+        client = LLMClient(llm_settings)
     except (LLMConfigError, ConfigError) as exc:
         print(f"generation blocked: {exc}", file=sys.stderr)
         return EXIT_BLOCKED
-    previous, resumed_from = [], None
-    settings = GenerationSettings()
-    if args.resume:
-        previous, settings = load_previous(Path(args.resume), revisit_rejected=args.revisit_rejected)
-        resumed_from = Path(args.resume).name
-    for name in ("count", "pool_size", "max_candidates", "repair_limit"):
-        if getattr(args, name) is not None:
-            setattr(settings, name, getattr(args, name))
-    settings.cleanup_containers = args.cleanup_containers
-    if settings.count < 1 or settings.max_candidates < 1 or not 0 <= settings.repair_limit <= 5:
-        print("invalid --count/--max-candidates/--repair-limit", file=sys.stderr)
-        return EXIT_USAGE
     rec = RunRecorder(cfg.runs_dir)
     print(f"run directory: {rec.root}")
     try:
@@ -391,12 +460,36 @@ def build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--task-id", help="task ID when the verification run contains multiple tasks")
     audit.set_defaults(func=_cmd_audit)
 
+    mutate = sub.add_parser("mutate", help="mutate a mechanically passing reference in Docker")
+    mutate.add_argument("--config", default=PROJECT_CONFIG_DEFAULT)
+    mutate.add_argument("--run", required=True, help="source mechanical verification run ID or directory")
+    mutate.add_argument("--attempts", type=int, help="maximum deterministic mutants to execute")
+    mutate.add_argument("--min-score", type=float, help="minimum score for a required mutation policy")
+    mutate.add_argument("--required", action="store_true", help="treat configured score policy as mandatory")
+    mutate.set_defaults(func=_cmd_mutate)
+
+    report = sub.add_parser("report", help="aggregate sealed generation and linked evidence runs")
+    report.add_argument("--config", default=PROJECT_CONFIG_DEFAULT)
+    report.add_argument("--run", action="append", required=True, help="generation or verification run ID; repeatable")
+    report.set_defaults(func=_cmd_report)
+
+    publish = sub.add_parser("publish", help="export only fully verified generated task packages")
+    publish.add_argument("--config", default=PROJECT_CONFIG_DEFAULT)
+    publish.add_argument("--run", required=True, help="sealed generation run ID")
+    publish.add_argument("--out", required=True, help="new or empty export directory outside runs/")
+    publish.set_defaults(func=_cmd_publish)
+
     gen = sub.add_parser("generate", help="autonomously generate mechanically verified feature tasks")
     gen.add_argument("--config", default="config.toml")
-    gen.add_argument("--count", type=int, help="number of MECHANICAL_PASS tasks to produce (default 1)")
+    gen.add_argument("--count", type=int, help="number of fully VERIFIED generated tasks to produce (default 1)")
     gen.add_argument("--pool-size", type=int, help="feature candidates to discover (default 8)")
-    gen.add_argument("--max-candidates", type=int, help="candidates to attempt end-to-end (default 4)")
+    gen.add_argument("--max-candidates", type=int, help="candidate attempt budget (default from profile)")
+    gen.add_argument("--attempt-budget", type=int, help="alias for --max-candidates")
     gen.add_argument("--repair-limit", type=int, help="repair attempts per stage (default 2)")
+    gen.add_argument("--profile", choices=("constrained", "standard", "advanced"),
+                     help="resource profile (default from config, else constrained)")
+    gen.add_argument("--deadline-seconds", type=int, help="overall bounded execution deadline")
+    gen.add_argument("--model-request-budget", type=int, help="maximum generation model requests")
     gen.add_argument("--resume", help="previous generation run directory to continue from")
     gen.add_argument("--revisit-rejected", action="store_true",
                      help="with --resume, reopen REJECTED candidates as new revisions in the new run")

@@ -465,6 +465,8 @@ def _pass(run, cand):
     cand.task_id, cand.package_digest = cand.id, "d"
     run._event(M.mark_mechanical(cand, {"verdict": "MECHANICAL_PASS", "task_id": cand.id, "package_digest": "d"}))
     run._move(cand, M.PENDING_AUDIT, "simulated")
+    audit_event = M.apply_audit_result(cand, {"decision": "VERIFIED", "audit_run": "audit-test"})
+    run._event(audit_event)
 
 
 def test_partial_completion_is_incomplete_and_sealed(tmp_path, monkeypatch):
@@ -480,6 +482,7 @@ def test_partial_completion_is_incomplete_and_sealed(tmp_path, monkeypatch):
     code = run.run()
     summary = json.loads((run.rec.root / "summary.json").read_text())
     assert code == 3 and summary["status"] == "incomplete" and summary["achieved"] == 1
+    assert summary["counts"]["attempted_candidates"] == 2
     assert sum(c.state == M.SCREENED for c in run.candidates) == 1  # max_candidates respected
     assert verify_manifest(run.rec.root).ok
     events = [json.loads(line) for line in (run.rec.root / "events.jsonl").read_text().splitlines()]
@@ -522,7 +525,7 @@ def test_resume_restarts_interrupted_candidates(tmp_path):
     run._save_state()
     candidates, settings = load_previous(run.rec.root)
     states = {x.id: (x.state, x.revision) for x in candidates}
-    assert states == {"gen-c0": (M.REJECTED, 1), "gen-c1": (M.SCREENED, 2), "gen-c2": (M.PENDING_AUDIT, 1)}
+    assert states == {"gen-c0": (M.REJECTED, 1), "gen-c1": (M.SCREENED, 2), "gen-c2": (M.VERIFIED, 1)}
     revisited, _ = load_previous(run.rec.root, revisit_rejected=True)
     states = {x.id: (x.state, x.revision) for x in revisited}
     assert states["gen-c0"] == (M.SCREENED, 2)

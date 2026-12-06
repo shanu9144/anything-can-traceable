@@ -428,6 +428,14 @@ def test_test_index_associations(indexed):
     assert {"symbol": "click.core", "type": "heuristic_file_name"} in run["associations"]
 
 
+def test_sealed_index_run_can_be_used_without_cache_pointer(indexed):
+    cfg, summary, _, _ = indexed
+    (Path(cfg.intelligence_cache_dir) / "current.json").unlink()
+    artifact_dir, stored = load_intelligence(cfg)
+    assert artifact_dir == Path(cfg.runs_dir) / summary["run_id"] / "repository-intelligence"
+    assert stored["_key"] == summary["cache_key"]
+
+
 def test_cache_hit_tamper_and_invalidation(indexed, tmp_path):
     cfg, first, root, _ = indexed
     second = index_repository(cfg, RunRecorder(cfg.runs_dir))

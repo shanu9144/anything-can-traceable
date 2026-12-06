@@ -29,7 +29,8 @@ def choose_areas(intel: Intelligence, pool_size: int, per_area: int) -> list[str
     return ordered[:needed]
 
 
-def validate_candidate(proposal: dict, intel: Intelligence, inventory_paths: set[str]) -> tuple[list[str], list[dict]]:
+def validate_candidate(proposal: dict, intel: Intelligence, inventory_paths: set[str],
+                       max_complexity: str = "medium") -> tuple[list[str], list[dict]]:
     """Return (problems, validated_references). Any problem rejects the candidate."""
     problems: list[str] = []
     text = " ".join(str(proposal.get(k, "")) for k in ("title", "motivation", "proposed_behaviour"))
@@ -42,8 +43,9 @@ def validate_candidate(proposal: dict, intel: Intelligence, inventory_paths: set
         problems.append(f"{SCOPE}: unsafe behaviour")
     if proposal.get("depends_on_other_tasks"):
         problems.append(f"{SCOPE}: depends on another task")
-    if proposal.get("complexity") == "high":
-        problems.append(f"{SCOPE}: too broad (complexity high)")
+    complexity_order = {"low": 0, "medium": 1, "high": 2}
+    if complexity_order.get(proposal.get("complexity"), 99) > complexity_order.get(max_complexity, 1):
+        problems.append(f"{SCOPE}: complexity {proposal.get('complexity')} is too broad for profile maximum {max_complexity}")
     for path in proposal["target_files"]:
         if not re.fullmatch(r"src/click/[a-z_][a-z0-9_/]*\.py", path) or ".." in path:
             problems.append(f"{SCOPE}: target file {path!r} outside src/click/")

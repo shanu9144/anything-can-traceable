@@ -18,9 +18,9 @@ mkdir -p "$DEST"
 # Never --delete: WSL-side runs/, repositories/ and .venv are owned by WSL and must survive.
 rsync -a --exclude .venv --exclude repositories --exclude runs --exclude jobs --exclude build --exclude cache --exclude config.toml \
   --exclude .env --exclude '.env.*' \
-  --exclude __pycache__ --exclude '*.egg-info' --exclude .pytest_cache --exclude .git \
+  --exclude __pycache__ --exclude '*.egg-info' --exclude .pytest_cache --exclude '.pytest-tmp*' --exclude .git \
   "$SRC/" "$DEST/"
-find "$DEST" -type f \( -name '*.py' -o -name '*.sh' -o -name 'Dockerfile' -o -name '*.toml' \
+find "$DEST" -path "$DEST/.pytest-tmp*" -prune -o -type f \( -name '*.py' -o -name '*.sh' -o -name 'Dockerfile' -o -name '*.toml' \
   -o -name '*.json' -o -name '*.md' -o -name '*.patch' -o -name '*.txt' \) \
   -not -path "$DEST/.venv/*" -not -path "$DEST/runs/*" -not -path "$DEST/repositories/*" \
   -exec sed -i 's/\r$//' {} +

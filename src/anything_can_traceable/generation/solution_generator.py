@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import re
 import shutil
 from dataclasses import dataclass, field
@@ -60,7 +61,8 @@ class Workspace:
                 raise EditError(f"symlink in path: {rel}")
         return target
 
-    def apply(self, edits: list[dict]) -> None:
+    def apply(self, edits: list[dict], *, max_changed_files: int = 5,
+              max_implementation_bytes: int = 100_000) -> None:
         pending: dict[Path, str] = {}
         for i, edit in enumerate(edits):
             target = self._target(edit["path"])
@@ -93,7 +95,7 @@ class Workspace:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8", newline="\n")
 
-    def diff(self) -> tuple[str, list[str]]:
+    def diff(self, *, max_changed_files: int = 5, max_implementation_bytes: int = 100_000) -> tuple[str, list[str]]:
         add = run_command(["git", "-C", str(self.path), "add", "-A"], timeout=120)
         if not add.ok:
             raise EditError(f"git add failed: {add.stderr.strip()}")
@@ -104,12 +106,79 @@ class Workspace:
         for rel in changed:
             if not ALLOWED_PATH_RE.fullmatch(rel) or PROTECTED_PATCH_PATHS.search(rel):
                 raise EditError(f"unauthorized change to {rel}")
+        if len(changed) > max_changed_files:
+            raise EditError(f"patch changes {len(changed)} files; profile limit is {max_changed_files}")
+        added_runtime = False
+        implementation_bytes = 0
+        for rel in changed:
+            baseline = run_command(["git", "-C", str(self.path), "show", f"{self.sha}:{rel}"], timeout=30)
+            before = baseline.stdout if baseline.ok else ""
+            current = (self.path / rel).read_text(encoding="utf-8")
+            implementation_bytes += len(current.encode("utf-8"))
+            if implementation_bytes > max_implementation_bytes:
+                raise EditError(f"implementation {rel} exceeds profile size limit {max_implementation_bytes} bytes")
+            base_tree, current_tree = ast.parse(before), ast.parse(current)
+            # Ignore only docstrings and location fields when comparing behavior-level syntax.
+            if _without_docstrings(base_tree) == _without_docstrings(current_tree):
+                continue
+            if _has_added_executable_code(before, current):
+                added_runtime = True
+        if changed and not added_runtime:
+            raise EditError("patch changes no runtime behavior; documentation-only or no-op implementation rejected")
         if not patch.stdout.strip():
             raise EditError("edits produced an empty patch")
         if redact(patch.stdout) != patch.stdout:
             raise EditError("patch contains credential-like content")
         self.changed = changed
         return patch.stdout, changed
+
+
+def _without_docstrings(tree: ast.AST) -> str:
+    class Strip(ast.NodeTransformer):
+        def _strip(self, node):
+            self.generic_visit(node)
+            body = getattr(node, "body", None)
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                node.body = body[1:]
+            return node
+
+        visit_Module = _strip
+        visit_FunctionDef = _strip
+        visit_AsyncFunctionDef = _strip
+        visit_ClassDef = _strip
+
+    return ast.dump(Strip().visit(tree), include_attributes=False)
+
+
+def _has_added_executable_code(before: str, after: str) -> bool:
+    diff = list(difflib.unified_diff(before.splitlines(), after.splitlines(), n=0))
+    added_lines = set()
+    target_line = 1
+    for line in diff:
+        if line.startswith("@@"):
+            match = re.search(r"\+(\d+)(?:,(\d+))?", line)
+            if match:
+                target_line = int(match.group(1))
+        elif line.startswith("+") and not line.startswith("+++"):
+            added_lines.add(target_line)
+            target_line += 1
+        elif line.startswith(" "):
+            target_line += 1
+    tree = ast.parse(after)
+    for node in ast.walk(tree):
+        if getattr(node, "lineno", -1) not in added_lines:
+            continue
+        if isinstance(node, (ast.Pass, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                             ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            continue
+        if isinstance(node, ast.Return) and (node.value is None or
+                isinstance(node.value, ast.Constant) and node.value.value is None):
+            continue
+        return True
+    return False
 
 
 def numbered(text: str, ranges: list[tuple[int, int]], cap: int) -> str:

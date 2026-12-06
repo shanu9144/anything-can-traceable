@@ -223,11 +223,14 @@ def compute_stats(artifact_dir: Path) -> dict:
 
 def _baseline_input(cfg: Config):
     if cfg.baseline_run is None:
-        raise IntelligenceError("config [verification].baseline_run must point at the verified Phase 0 run")
+        raise IntelligenceError("config [verification].baseline_run is unset; run `baseline verify --config "
+                                "<config>` and set it to the resulting verified Phase 0 run")
     try:
         baseline = baseline_from_run(cfg.baseline_run)
     except (BuildError, OSError, KeyError, ValueError) as exc:
-        raise IntelligenceError(f"Phase 0 baseline evidence unusable: {exc}") from exc
+        raise IntelligenceError(f"Phase 0 baseline evidence at {cfg.baseline_run} is unusable: {exc}; "
+                                "run `baseline verify` in this execution environment and update "
+                                "[verification].baseline_run") from exc
     manifest = json.loads((Path(cfg.baseline_run) / "manifest.json").read_text(encoding="utf-8"))
     evidence = {f["path"]: f["sha256"] for f in manifest["files"]
                 if f["path"] in ("baseline/pytest.xml", "baseline/test_inventory.json", "baseline/repository.json")}
@@ -313,7 +316,21 @@ def index_repository(cfg: Config, rec: RunRecorder, fetch_upstream: bool = True)
 def load_intelligence(cfg: Config) -> tuple[Path, dict]:
     pointer = _pointer(cfg)
     if not pointer.exists():
-        raise IntelligenceError("no repository intelligence found; run `repo index` first")
+        baseline, evidence = _baseline_input(cfg)
+        for profile_path in sorted(Path(cfg.runs_dir).glob("*/repository-intelligence/repository_profile.json"),
+                                   reverse=True):
+            run_root = profile_path.parents[1]
+            if not verify_manifest(run_root).ok:
+                continue
+            artifact_dir = profile_path.parent
+            profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            key_path = artifact_dir / "cache_key.json"
+            stored = json.loads(key_path.read_text(encoding="utf-8")) if key_path.is_file() else {}
+            if profile.get("baseline_commit") == baseline.base_commit \
+                    and stored.get("phase0_evidence_sha256") == evidence \
+                    and stored.get("extractor") == extractor_fingerprint():
+                return artifact_dir, stored
+        raise IntelligenceError("no compatible sealed repository index found; run `repo index` first")
     current = json.loads(pointer.read_text(encoding="utf-8"))
     target = Path(cfg.intelligence_cache_dir) / current["key"]
     check = verify_manifest(target)
