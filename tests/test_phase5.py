@@ -6,7 +6,8 @@ from anything_can_traceable.config import Config
 from anything_can_traceable.generation.models import (Candidate, MECHANICAL_PASS, MUTATION_PENDING,
     PENDING_AUDIT, VERIFIED, TransitionError, apply_audit_result, transition)
 from anything_can_traceable.generation.pipeline import PROFILE_DEFAULTS, generation_settings
-from anything_can_traceable.evidence.manifest import write_manifest
+from anything_can_traceable.evidence.manifest import sha256_file, write_manifest
+from anything_can_traceable.packaging import package_snapshot
 from anything_can_traceable.reporting import ReportError, _generation_data, _html_report, _inside_runs, create_report
 from anything_can_traceable import audit as audit_module
 from anything_can_traceable.llm.client import LLMError
@@ -168,3 +169,36 @@ def test_publication_blocks_unverified_fixture_and_leaves_no_export(tmp_path, mo
     with pytest.raises(PublishError, match="no VERIFIED"):
         publish_verified_run(cfg, source.name, destination)
     assert not destination.exists()
+
+
+def test_report_keeps_fixture_mutations_out_of_generated_scores(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    verify = runs / "verify-001"
+    task = verify / "tasks/dev-fixture-001"
+    task.mkdir(parents=True)
+    (task / "task.toml").write_text('[metadata]\ntask_id = "dev-fixture-001"\n'
+                                     'development_fixture = true\nbase_commit = "' + "a" * 40 + '"\n',
+                                     encoding="utf-8")
+    digest = package_snapshot(task)["digest"]
+    (verify / "summary.json").write_text(__import__("json").dumps({"command": "verify", "tasks": {
+        "dev-fixture-001": {"verdict": "MECHANICAL_PASS", "package_digest": digest}}}), encoding="utf-8")
+    write_manifest(verify)
+    mutation = runs / "mutation-001"
+    (mutation / "mutation").mkdir(parents=True)
+    (mutation / "mutation/source.json").write_text(__import__("json").dumps({
+        "source_run": verify.name, "source_manifest_sha256": sha256_file(verify / "manifest.json"),
+        "task_id": "dev-fixture-001", "package_digest": digest, "development_fixture": True}), encoding="utf-8")
+    (mutation / "summary.json").write_text(__import__("json").dumps({"command": "mutate", "status": "PASS",
+        "score": 1.0, "execution_seconds": 10,
+        "counts": {"KILLED": 2, "SURVIVED": 0, "INVALID": 0, "TIMEOUT": 0,
+                   "ENVIRONMENT_ERROR": 0, "EQUIVALENT_CONFIRMED": 0, "UNRESOLVED": 0}}), encoding="utf-8")
+    write_manifest(mutation)
+    cfg = Config(runs_dir=runs, extensions={})
+    summary, matrix, _, _, _ = _generation_data(cfg, mutation.name)
+    assert summary["evidence_integrity"]["ok"]
+    assert summary["counts"]["development_fixtures"] == 1
+    assert summary["mutation_outcomes"] == {}
+    assert summary["fixture_mutation_outcomes"]["KILLED"] == 2
+    assert summary["fixture_mutation_scores"] == [1.0]
+    assert matrix[0]["development_fixture"]

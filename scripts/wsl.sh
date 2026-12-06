@@ -2,6 +2,7 @@
 # Sync the Windows checkout into the WSL project copy, then run a command there.
 #   wsl.exe -d Ubuntu -e bash "<windows-project>/scripts/wsl.sh" python -m pytest -q
 #   wsl.exe -d Ubuntu -e bash "<windows-project>/scripts/wsl.sh" pull-runs   # copy runs/ back to Windows
+#   wsl.exe -d Ubuntu -e bash "<windows-project>/scripts/wsl.sh" pull-run <run-id> # copy one sealed run only
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,6 +12,26 @@ if [[ "${1:-}" == "pull-runs" ]]; then
   mkdir -p "$SRC/runs"
   rsync -a --no-perms --no-owner --no-group --chmod=ugo=rwX "$DEST/runs/" "$SRC/runs/"
   echo "pulled $DEST/runs -> $SRC/runs"
+  exit 0
+fi
+
+if [[ "${1:-}" == "pull-run" ]]; then
+  RUN_ID="${2:-}"
+  if [[ ! "$RUN_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "usage: $0 pull-run <run-id>" >&2
+    exit 2
+  fi
+  SOURCE_RUN="$DEST/runs/$RUN_ID"
+  TARGET_RUN="$SRC/runs/$RUN_ID"
+  [[ -d "$SOURCE_RUN" ]] || { echo "WSL run not found: $RUN_ID" >&2; exit 1; }
+  [[ ! -e "$TARGET_RUN" ]] || { echo "refusing to overwrite existing Windows run: $RUN_ID" >&2; exit 1; }
+  "$DEST/.venv/bin/python" -m anything_can_traceable evidence verify --run "$SOURCE_RUN" >/dev/null || {
+    echo "refusing to copy unverified WSL run: $RUN_ID" >&2
+    exit 1
+  }
+  mkdir -p "$SRC/runs"
+  rsync -a --no-perms --no-owner --no-group --chmod=ugo=rwX "$SOURCE_RUN/" "$TARGET_RUN/"
+  echo "pulled sealed run $RUN_ID -> $TARGET_RUN"
   exit 0
 fi
 

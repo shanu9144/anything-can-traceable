@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .evidence.manifest import sha256_file, verify_manifest
 from .evidence.recorder import RunRecorder
+from .packaging import package_snapshot
 from .verification.gates import GATE_NAMES, MECHANICAL_PASS
 from .verification.mutation import mutation_settings
 
@@ -126,6 +127,69 @@ def _generation_data(cfg, run_id: str) -> tuple[dict, list[dict], dict, dict, li
         raise ReportError(f"source run {run_id} failed its evidence manifest")
     manifest_hash = sha256_file(root / "manifest.json") if (root / "manifest.json").is_file() else None
     run_summary = _json(root / "summary.json", {}) or {}
+    if run_summary.get("command") == "mutate":
+        mutation_source = _json(root / "mutation/source.json", {}) or {}
+        source_verification_id = mutation_source.get("source_run")
+        source_records = [{"run_id": run_id, "manifest_sha256": manifest_hash,
+                           "manifest_ok": seal.ok, "kind": "mutation"}]
+        source_valid = False
+        source_task = {}
+        if source_verification_id:
+            vroot = _inside_runs(runs_dir, source_verification_id)
+            vseal = verify_manifest(vroot)
+            vhash = sha256_file(vroot / "manifest.json") if (vroot / "manifest.json").is_file() else None
+            source_records.append({"run_id": source_verification_id, "manifest_sha256": vhash,
+                                   "manifest_ok": vseal.ok, "kind": "verification"})
+            vsummary = _json(vroot / "summary.json", {}) or {}
+            task_id = mutation_source.get("task_id")
+            task_result = (vsummary.get("tasks") or {}).get(task_id, {})
+            package_dir = vroot / "tasks" / str(task_id or "")
+            digest_ok = package_dir.is_dir() and package_snapshot(package_dir)["digest"] == \
+                mutation_source.get("package_digest")
+            source_valid = (vseal.ok and vhash == mutation_source.get("source_manifest_sha256")
+                            and task_result.get("verdict") == MECHANICAL_PASS and digest_ok
+                            and task_result.get("package_digest") == mutation_source.get("package_digest"))
+            if package_dir.is_dir():
+                try:
+                    import tomllib
+                    source_task = tomllib.loads((package_dir / "task.toml").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    source_task = {}
+        fixture = bool(mutation_source.get("development_fixture") or
+                       (source_task.get("metadata") or {}).get("development_fixture"))
+        mutation_counts = run_summary.get("counts") or {}
+        generated_mutations = {} if fixture else mutation_counts
+        fixture_mutations = mutation_counts if fixture else {}
+        matrix = [{"candidate_id": None, "task_id": mutation_source.get("task_id"),
+                   "title": (source_task.get("metadata") or {}).get("title"), "capability": None,
+                   "state": run_summary.get("status", "unknown"), "mechanical_pass": source_valid,
+                   "attempted": False, "nop_reward": None, "oracle_reward": None,
+                   "verification_run": source_verification_id, "mutation_run": run_id, "audit_run": None,
+                   "reason": run_summary.get("error"), "development_fixture": fixture,
+                   "missing_evidence": not source_valid}]
+        summary = {"run_id": run_id, "status": run_summary.get("status", "unknown"),
+                   "requested_verified_tasks": 0,
+                   "counts": {"discovered_candidates": 0, "attempted_candidates": 0,
+                              "mechanically_passing_generated_tasks": 0, "fully_verified_generated_tasks": 0,
+                              "pending_audits": 0, "rejected_candidates": 0,
+                              "environmental_or_blocked_candidates": 0,
+                              "development_fixtures": int(fixture), "missing_evidence_candidates": int(not source_valid)},
+                   "baseline_identity": {"commit": (source_task.get("metadata") or {}).get("base_commit"),
+                                         "phase0_run": (source_task.get("metadata") or {}).get("baseline_run")},
+                   "repository_intelligence": {"available": False,
+                                               "reason": "not applicable to standalone mutation evidence"},
+                   "mutation_outcomes": generated_mutations, "fixture_mutation_outcomes": fixture_mutations,
+                   "mutation_scores": [run_summary["score"]] if run_summary.get("score") is not None and not fixture else [],
+                   "fixture_mutation_scores": [run_summary["score"]] if run_summary.get("score") is not None and fixture else [],
+                   "nop_rewards": [], "oracle_rewards": [], "mechanical_gate_counts": {},
+                   "semantic_audit_outcomes": {}, "audit_modes": {},
+                   "reconciled_test_outcomes": {agent: {suite: {} for suite in ("feature", "regression")}
+                                                   for agent in ("nop", "oracle")},
+                   "repair_attempts": 0, "execution_durations_seconds": {"mutation": run_summary.get("execution_seconds")},
+                   "evidence_integrity": {"ok": all(item["manifest_ok"] for item in source_records)
+                                          and source_valid, "sources": source_records}}
+        return summary, matrix, {"failure_reasons": {}, "blocked": int(not source_valid), "non_passing_tests": []}, \
+            {"models": []}, []
     if not (root / "generation/state.json").is_file() and run_summary.get("command") == "verify":
         tasks = run_summary.get("tasks", {}) if isinstance(run_summary.get("tasks"), dict) else {}
         matrix, gates = [], Counter()
@@ -389,7 +453,9 @@ def _html_report(summary: dict, matrix: list[dict]) -> str:
         simple_table("Audit modes", summary.get("audit_modes", {}))
     mutations = simple_table("Mutation outcomes", summary.get("mutation_outcomes", {})) + \
         simple_table("Mutation scores", {"scores": summary.get("mutation_scores", []),
-                                          "aggregate": summary.get("mutation_score")})
+                                          "aggregate": summary.get("mutation_score")}) + \
+        simple_table("Development fixture mutation outcomes", summary.get("fixture_mutation_outcomes", {})) + \
+        simple_table("Development fixture mutation scores", {"scores": summary.get("fixture_mutation_scores", [])})
     model_rows = "".join("<tr>" + "".join("<td>" + html.escape(str(entry.get(key, ""))) + "</td>"
                        for key in ("stage", "provider", "model", "requests", "retries", "total_tokens", "latency_ms")) + "</tr>"
                        for entry in (summary.get("model_usage") or {}).get("models", []))
@@ -432,6 +498,8 @@ def create_report(cfg, run_ids: list[str]) -> tuple[int, Path, dict]:
     counts = Counter()
     for summary in summaries:
         counts.update(summary["counts"])
+    counts["development_fixtures"] = len({str(row.get("task_id")) for row in matrices
+                                          if row.get("development_fixture") and row.get("task_id")})
     def aggregate_counter(key: str) -> dict:
         combined_counter = Counter()
         for item in summaries:
@@ -468,7 +536,9 @@ def create_report(cfg, run_ids: list[str]) -> tuple[int, Path, dict]:
         "semantic_audit_outcomes": aggregate_counter("semantic_audit_outcomes"),
         "audit_modes": aggregate_counter("audit_modes"),
         "mutation_outcomes": aggregate_counter("mutation_outcomes"),
+        "fixture_mutation_outcomes": aggregate_counter("fixture_mutation_outcomes"),
         "mutation_scores": [value for s in summaries for value in s["mutation_scores"]],
+        "fixture_mutation_scores": [value for s in summaries for value in s.get("fixture_mutation_scores", [])],
         "reconciled_test_outcomes": {agent: {suite: dict(sorted(test_outcomes[agent][suite].items()))
             for suite in ("feature", "regression")} for agent in ("nop", "oracle")},
         "execution_durations_seconds": dict(sorted(durations.items())),
