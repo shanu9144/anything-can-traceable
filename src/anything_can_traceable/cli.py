@@ -16,6 +16,8 @@ from .evidence.manifest import verify_manifest
 from .evidence.recorder import RunRecorder
 from .preflight import PASS, run_preflight
 
+PROJECT_CONFIG_DEFAULT = "configs/click-8.5.1.toml"
+
 
 def _load_cfg(path: str):
     try:
@@ -350,13 +352,15 @@ def build_parser() -> argparse.ArgumentParser:
     repo = sub.add_parser("repo", help="repository intelligence (static, deterministic, no LLM)")
     repo_sub = repo.add_subparsers(dest="repo_command", required=True)
     ri = repo_sub.add_parser("index", help="index the verified baseline commit (cached)")
-    ri.add_argument("--config", default="config.toml")
+    ri.add_argument("--config", default=PROJECT_CONFIG_DEFAULT,
+                    help=f"config path (default: {PROJECT_CONFIG_DEFAULT})")
     ri.add_argument("--no-fetch", action="store_true", help="do not fetch upstream; use the cached remote ref")
     ri.set_defaults(func=_cmd_repo_index)
     rs = repo_sub.add_parser("inspect", help="show one symbol, its members, references, tests and docs")
     rs.add_argument("--symbol", required=True, help="e.g. click.Context or click.core.Option.get_default")
     rs.add_argument("--source", action="store_true", help="include verbatim source from the baseline commit")
-    rs.add_argument("--config", default="config.toml")
+    rs.add_argument("--config", default=PROJECT_CONFIG_DEFAULT,
+                    help=f"config path (default: {PROJECT_CONFIG_DEFAULT})")
     rs.set_defaults(func=_cmd_repo_inspect)
     rc = repo_sub.add_parser("context", help="build a verified, budgeted context bundle")
     rc.add_argument("--category", help="capability id, e.g. options")
@@ -366,11 +370,13 @@ def build_parser() -> argparse.ArgumentParser:
     rc.add_argument("--max-chars", type=int, help="context budget (default: config intelligence.max_context_chars)")
     rc.add_argument("--summary", action="store_true", help="print an overview instead of the full bundle")
     rc.add_argument("--record", action="store_true", help="store bundle + verification as a sealed evidence run")
-    rc.add_argument("--config", default="config.toml")
+    rc.add_argument("--config", default=PROJECT_CONFIG_DEFAULT,
+                    help=f"config path (default: {PROJECT_CONFIG_DEFAULT})")
     rc.set_defaults(func=_cmd_repo_context)
     rsc = repo_sub.add_parser("screen", help="keyword/structural upstream screening (not proof of novelty)")
     rsc.add_argument("--query", required=True)
-    rsc.add_argument("--config", default="config.toml")
+    rsc.add_argument("--config", default=PROJECT_CONFIG_DEFAULT,
+                     help=f"config path (default: {PROJECT_CONFIG_DEFAULT})")
     rsc.set_defaults(func=_cmd_repo_screen)
 
     llm = sub.add_parser("llm", help="model provider utilities")

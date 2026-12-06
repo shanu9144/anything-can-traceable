@@ -53,7 +53,7 @@ On Windows PowerShell, create the environment with `py -3.13 -m venv .venv`, the
 
 Edit `config.toml` for the local repository paths, container engine, baseline run, and model settings. Keep API credentials in environment variables or an ignored `.env` file; never place secrets in TOML, task packages, or evidence. `.env.example` shows the variable names used by the prototype.
 
-The checked-in `configs/click-8.5.1.toml` is the project-specific prototype configuration. It references local baseline and cache paths; use `config.example.toml` to set up a fresh checkout.
+The checked-in `configs/click-8.5.1.toml` is the project-specific prototype configuration. It references local baseline and cache paths; use `config.example.toml` to set up a fresh checkout. Repository-intelligence commands default to this project config. Pass `--config config.toml` only after setting `[verification].baseline_run` to a verified Phase 0 run in that config.
 
 ## Common commands
 
@@ -74,8 +74,9 @@ python -m anything_can_traceable task validate --task build/tasks/dev-fixture-00
 python -m anything_can_traceable evidence verify --run runs/<run-id>
 
 # Index and inspect the verified baseline
-python -m anything_can_traceable repo index --config config.toml
-python -m anything_can_traceable repo inspect --config config.toml --symbol click.Context
+python -m anything_can_traceable repo index
+python -m anything_can_traceable repo inspect --symbol click.Context
+python -m anything_can_traceable repo context --query "parameter validation"
 
 # Generate candidates (completion requires a candidate to pass all existing checks)
 python -m anything_can_traceable generate --config config.toml --count 1
