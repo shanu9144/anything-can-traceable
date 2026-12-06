@@ -1,0 +1,18 @@
+# DEVELOPMENT FIXTURE - infrastructure testing only; not one of the five generated hackathon tasks.
+task_id = "dev-fixture-001"
+title = "Dev fixture: pluralized count formatting helper"
+development_fixture = true
+instruction_file = "instruction.md"
+patch_file = "feature.patch"
+feature_test_files = ["test_feature.py"]
+fail_to_pass = [
+    "test_feature.py::test_pluralize_singular",
+    "test_feature.py::test_pluralize_default_plural",
+    "test_feature.py::test_pluralize_custom_plural",
+]
+# All tests that passed in the verified Phase 0 baseline run.
+pass_to_pass = "baseline-passed"
+
+[resources]
+cpus = 2
+memory_mb = 4096

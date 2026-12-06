@@ -1,0 +1,21 @@
+diff --git a/src/click/utils.py b/src/click/utils.py
+--- a/src/click/utils.py
++++ b/src/click/utils.py
+@@ -654,6 +654,17 @@ def _expand_args(
+     return out
+ 
+ 
++def pluralize(count: int, singular: str, plural: str | None = None) -> str:
++    """Format ``count`` followed by the singular or plural noun.
++
++    ``pluralize(1, "file")`` returns ``"1 file"`` and ``pluralize(2, "file")``
++    returns ``"2 files"``. Pass ``plural`` for irregular nouns.
++    """
++    if count == 1:
++        return f"{count} {singular}"
++    return f"{count} {plural if plural is not None else singular + 's'}"
++
++
+ def __getattr__(name: str) -> object:
+     import warnings
+ 

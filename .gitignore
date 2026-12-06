@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.pytest-tmp*/
+build/
+dist/
+
+# Secrets and local configuration
+.env
+config.toml
+.vscode/
+
+# Large / generated working data
+repositories/
+runs/
+jobs/
+cache/

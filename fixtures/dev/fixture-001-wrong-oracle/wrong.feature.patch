@@ -1,0 +1,17 @@
+diff --git a/src/click/utils.py b/src/click/utils.py
+--- a/src/click/utils.py
++++ b/src/click/utils.py
+@@ -654,6 +654,13 @@ def _expand_args(
+     return out
+ 
+ 
++def pluralize(count: int, singular: str, plural: str | None = None) -> str:
++    # Deliberately incorrect reference: ignores the custom plural form.
++    if count == 1:
++        return f"{count} {singular}"
++    return f"{count} {singular}s"
++
++
+ def __getattr__(name: str) -> object:
+     import warnings
+ 

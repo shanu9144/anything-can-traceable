@@ -1,0 +1,56 @@
+# Copy to config.toml and adjust. Relative paths resolve against this file's directory.
+# Never put API keys or credentials in this file.
+
+[repository]
+url = "https://github.com/pallets/click.git"
+path = "repositories/click"
+# Pin one of these for reproducibility; if both are empty the latest stable release tag is selected.
+release_tag = ""
+baseline_sha = ""
+
+[output]
+runs_dir = "runs"
+
+[container]
+# "auto" uses docker if available, otherwise podman. Both run the same OCI image.
+engine = "auto"
+# "auto" derives the Python version from the baseline's requires-python / tox env_list.
+python_image = "auto"
+
+[harbor]
+version_spec = "==0.25.*"
+
+[execution]
+timeout_seconds = 1800
+
+[factory]
+task_count = 5
+
+[verification]
+# Phase 0 run directory holding the verified baseline evidence (required by `verify`).
+baseline_run = ""
+harbor_timeout_seconds = 3600
+# Mirrors the participant guide's `--no-delete`; set false to let Harbor remove trial containers.
+keep_environments = true
+
+[intelligence]
+# Repository-intelligence cache, keyed by baseline SHA, upstream SHA, schema/extractor version and capabilities.
+cache_dir = "cache/intelligence"
+# Empty = built-in templates/intelligence/capabilities.toml
+capabilities_file = ""
+# Read-only upstream snapshot for novelty screening (fetched with git; never merged into the baseline).
+upstream_enabled = true
+upstream_ref = "main"
+max_context_chars = 12000
+
+[auditor]
+# Disabled until an independent reviewer is configured. Same-model mode must be explicitly allowed.
+enabled = false
+provider = "openai_compatible"
+endpoint = "https://api.example.com/v1"
+model = "reviewer-model"
+api_key_env = "AUDITOR_API_KEY"
+timeout = 300
+retry_limit = 1
+max_context_size = 12000
+require_distinct_model = true

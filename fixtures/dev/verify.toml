@@ -1,0 +1,14 @@
+# Verification config for development fixtures (run from the project root in WSL).
+# Relative paths resolve against this file's directory.
+
+[repository]
+url = "https://github.com/pallets/click.git"
+path = "../../repositories/click"
+
+[output]
+runs_dir = "../../runs"
+
+[verification]
+baseline_run = "../../runs/20261206T074828Z-ecaf5279"
+harbor_timeout_seconds = 3600
+keep_environments = true

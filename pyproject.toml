@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anything-can-traceable"
+version = "0.0.1"
+description = "Traceable coding-task factory with mechanical verification and semantic auditing"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "packaging>=23",
+]
+
+[project.optional-dependencies]
+harbor = ["harbor==0.25.*"]
+dev = ["pytest>=8", "faker>=40"]
+
+[project.scripts]
+anything-can-traceable = "anything_can_traceable.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: requires real git/docker on the host",
+]

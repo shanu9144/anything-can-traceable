@@ -1,0 +1,92 @@
+# Capability areas for repository intelligence (organizational categories, NOT feature tasks).
+# Patterns are matched against symbols/modules actually extracted from the baseline commit;
+# a pattern that matches nothing is reported as unmatched, never assumed to exist.
+#   modules  : exact module names
+#   symbols  : fnmatch patterns over fully qualified symbol names
+#   keywords : lowercase terms matched against doc headings/paths and test names
+
+[[capability]]
+id = "commands"
+title = "Commands and groups"
+modules = []
+symbols = ["click.core.Command", "click.core.Command.*", "click.core.Group", "click.core.Group.*",
+           "click.core.CommandCollection*", "click.decorators.command", "click.decorators.group"]
+keywords = ["command", "group", "subcommand", "chain", "invoke"]
+
+[[capability]]
+id = "options"
+title = "Argument and option parsing"
+modules = ["click.parser"]
+symbols = ["click.core.Option", "click.core.Option.*", "click.core.Argument", "click.core.Argument.*",
+           "click.decorators.option", "click.decorators.argument", "click.parser.*"]
+keywords = ["option", "argument", "flag", "multiple", "nargs", "parser"]
+
+[[capability]]
+id = "parameter-types"
+title = "Parameter types and conversion"
+modules = ["click.types"]
+symbols = ["click.types.*", "click.core.Parameter", "click.core.Parameter.*"]
+keywords = ["type", "convert", "choice", "range", "path", "file", "datetime", "validation"]
+
+[[capability]]
+id = "context"
+title = "Context management"
+modules = ["click.globals"]
+symbols = ["click.core.Context", "click.core.Context.*", "click.globals.*", "click.decorators.pass_context",
+           "click.decorators.pass_obj", "click.decorators.make_pass_decorator"]
+keywords = ["context", "pass_context", "obj", "meta"]
+
+[[capability]]
+id = "configuration-defaults"
+title = "Configuration and defaults"
+modules = []
+symbols = ["click.core.ParameterSource*", "click.core.Context.lookup_default", "click.core.Parameter.get_default",
+           "click.core.Option.get_default", "click.core.Parameter.resolve_envvar_value",
+           "click.core.Option.resolve_envvar_value", "click.core.Parameter.value_from_envvar",
+           "click.core.Option.value_from_envvar", "click.core.Parameter.consume_value",
+           "click.core.Option.consume_value"]
+keywords = ["default", "envvar", "environment", "default_map", "auto_envvar_prefix"]
+
+[[capability]]
+id = "shell-completion"
+title = "Shell completion"
+modules = ["click.shell_completion"]
+symbols = ["click.shell_completion.*", "click.core.*.shell_complete", "click.types.*.shell_complete"]
+keywords = ["completion", "complete", "bash", "zsh", "fish"]
+
+[[capability]]
+id = "help-formatting"
+title = "Help formatting"
+modules = ["click.formatting", "click._textwrap"]
+symbols = ["click.formatting.*", "click._textwrap.*", "click.core.*.get_help*", "click.core.*.format_*",
+           "click.core.*.get_usage", "click.core.*.collect_usage_pieces", "click.decorators.help_option"]
+keywords = ["help", "usage", "format", "epilog", "wrap", "documentation"]
+
+[[capability]]
+id = "terminal-interaction"
+title = "Terminal interaction"
+modules = ["click.termui", "click._termui_impl", "click._winconsole"]
+symbols = ["click.termui.*", "click._termui_impl.*", "click.utils.echo", "click.decorators.password_option",
+           "click.decorators.confirmation_option"]
+keywords = ["prompt", "confirm", "progress", "pager", "style", "color", "echo", "edit", "launch", "getchar"]
+
+[[capability]]
+id = "error-handling"
+title = "Error handling"
+modules = ["click.exceptions"]
+symbols = ["click.exceptions.*", "click.core.Context.fail", "click.core.Context.abort", "click.core.Context.exit"]
+keywords = ["error", "exception", "abort", "exit", "usage error", "bad parameter"]
+
+[[capability]]
+id = "utilities"
+title = "Utilities"
+modules = ["click.utils", "click._compat", "click._utils"]
+symbols = ["click.utils.*", "click._compat.*", "click._utils.*"]
+keywords = ["utility", "utilities", "open_file", "get_app_dir", "format_filename", "stream"]
+
+[[capability]]
+id = "testing"
+title = "Testing support"
+modules = ["click.testing"]
+symbols = ["click.testing.*"]
+keywords = ["testing", "clirunner", "isolation", "invoke"]
