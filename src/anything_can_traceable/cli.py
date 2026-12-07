@@ -167,13 +167,14 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     from .generation import GenerationRun, load_previous
     from .generation.pipeline import generation_settings
     from .intelligence import IntelligenceError
-    from .llm import LLMClient, LLMConfigError, settings_from_config
+    from .llm import LLMClient, LLMConfigError, StageModelRouter, settings_from_config
     from .packaging import BuildError
     from .verification.mutation import mutation_settings
     cfg = _load_cfg(args.config)
     if cfg is None:
         return EXIT_USAGE
     previous, resumed_from = [], None
+    resume_candidate = args.resume_candidate
     try:
         settings = generation_settings(cfg, args.profile)
         mutation_settings(cfg)
@@ -181,8 +182,16 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         print(f"generation profile invalid: {exc}", file=sys.stderr)
         return EXIT_USAGE
     settings.config_path = args.config
+    if resume_candidate and (not args.resume or not args.revisit_rejected):
+        print("--resume-candidate requires --resume and --revisit-rejected", file=sys.stderr)
+        return EXIT_USAGE
     if args.resume:
-        previous, _ = load_previous(Path(args.resume), revisit_rejected=args.revisit_rejected)
+        try:
+            previous, _ = load_previous(Path(args.resume), revisit_rejected=args.revisit_rejected,
+                                         candidate_id=resume_candidate)
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"resume candidate invalid: {exc}", file=sys.stderr)
+            return EXIT_USAGE
         resumed_from = Path(args.resume).name
     for name in ("count", "pool_size", "max_candidates", "repair_limit", "deadline_seconds",
                  "model_request_budget"):
@@ -200,7 +209,11 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         llm_settings = replace(llm_settings, request_budget=min(llm_settings.request_budget,
                                                                   settings.model_request_budget),
                                max_output_tokens=settings.output_token_budget)
-        client = LLMClient(llm_settings)
+        stage_models = cfg.extensions.get("generation", {}).get("models", {})
+        if not isinstance(stage_models, dict) or set(stage_models) - {"discovery", "test_generation", "implementation"} or \
+                any(not isinstance(v, str) or not v.strip() for v in stage_models.values()):
+            raise ConfigError("[generation.models] must map discovery, test_generation and implementation to model names")
+        client = StageModelRouter(llm_settings, stage_models) if stage_models else LLMClient(llm_settings)
     except (LLMConfigError, ConfigError) as exc:
         print(f"generation blocked: {exc}", file=sys.stderr)
         return EXIT_BLOCKED
@@ -212,7 +225,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         print(f"generation blocked: {exc}", file=sys.stderr)
         return EXIT_BLOCKED
     run.candidates = previous
-    run.record_setup(resumed_from)
+    run.record_setup(resumed_from, resume_candidate, args.revisit_rejected)
     if run.sandbox is None:
         print("generation blocked: Docker sandbox unavailable (see generation/environment.json)", file=sys.stderr)
         run.finish()
@@ -493,6 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--resume", help="previous generation run directory to continue from")
     gen.add_argument("--revisit-rejected", action="store_true",
                      help="with --resume, reopen REJECTED candidates as new revisions in the new run")
+    gen.add_argument("--resume-candidate", help="with --resume --revisit-rejected, reopen only this candidate ID")
     gen.add_argument("--cleanup-containers", action="store_true",
                      help="afterwards remove only Harbor containers named after this run's task ids")
     gen.set_defaults(func=_cmd_generate)

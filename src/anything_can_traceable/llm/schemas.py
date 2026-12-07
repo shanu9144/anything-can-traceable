@@ -76,13 +76,12 @@ def extract_json(text: str) -> Any:
 
 S = {"type": "string", "minLength": 1}
 STR_LIST = {"type": "array", "items": S}
-SOURCE_REF = {"type": "object", "required": ["path", "symbol"],
-              "properties": {"path": S, "symbol": S, "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
-                             "claim": {"type": "string"}}}
+SOURCE_REF = {"type": "object", "required": ["evidence_id", "claim"], "additionalProperties": False,
+              "properties": {"evidence_id": S, "claim": S}}
 
 CANDIDATES_SCHEMA = {
     "type": "object", "required": ["candidates"],
-    "properties": {"candidates": {"type": "array", "minItems": 1, "maxItems": 6, "items": {
+    "properties": {"candidates": {"type": "array", "minItems": 0, "maxItems": 6, "items": {
         "type": "object",
         "required": ["title", "capability", "motivation", "current_behaviour", "proposed_behaviour",
                      "source_references", "public_api_changes", "acceptance_criteria", "backward_compatibility",
@@ -101,6 +100,7 @@ CANDIDATES_SCHEMA = {
             "complexity": {"type": "string", "enum": ["low", "medium", "high"]},
             "novelty_justification": S, "regression_risks": STR_LIST,
             "target_files": {"type": "array", "minItems": 1, "maxItems": 4, "items": S},
+            "documentation_deliverables": STR_LIST,
             "depends_on_other_tasks": {"type": "boolean"},
             "requires_network_or_credentials": {"type": "boolean"},
         }}}}}
@@ -111,21 +111,19 @@ NOVELTY_REVIEW_SCHEMA = {
                    "reasoning": S, "concerns": {"type": "array", "items": S}}}
 
 SPEC_SCHEMA = {
-    "type": "object",
-    "required": ["title", "problem_statement", "current_behaviour", "required_behaviour", "public_interface",
-                 "acceptance_criteria", "boundary_conditions", "error_behaviour", "backward_compatibility",
-                 "out_of_scope"],
+    "type": "object", "additionalProperties": False,
+    "required": ["proposed_behaviour", "requirements", "boundary_conditions", "error_behaviour",
+                 "backward_compatibility", "out_of_scope", "documentation_deliverables"],
     "properties": {
-        "title": {"type": "string", "minLength": 8, "maxLength": 120}, "problem_statement": S,
-        "current_behaviour": S, "required_behaviour": S,
-        "public_interface": {"type": "array", "minItems": 1, "items": {
-            "type": "object", "required": ["name", "signature", "description"],
-            "properties": {"name": S, "signature": S, "description": S}}},
-        "acceptance_criteria": {"type": "array", "minItems": 2, "maxItems": 10, "items": {
-            "type": "object", "required": ["id", "text"],
-            "properties": {"id": {"type": "string", "pattern": r"AC\d{1,2}"}, "text": S}}},
-        "boundary_conditions": STR_LIST, "error_behaviour": STR_LIST, "backward_compatibility": STR_LIST,
-        "out_of_scope": STR_LIST}}
+        "proposed_behaviour": S,
+        "requirements": {"type": "array", "minItems": 2, "maxItems": 8, "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["candidate_requirement", "acceptance_requirement", "scenario", "expected_outcome"],
+            "properties": {"candidate_requirement": S, "acceptance_requirement": S,
+                           "scenario": S, "expected_outcome": S}}},
+        "boundary_conditions": STR_LIST, "error_behaviour": STR_LIST,
+        "backward_compatibility": STR_LIST, "out_of_scope": STR_LIST,
+        "documentation_deliverables": STR_LIST}}
 
 TESTS_SCHEMA = {
     "type": "object", "required": ["filename", "source", "criteria_mapping"],
@@ -135,12 +133,38 @@ TESTS_SCHEMA = {
         "criteria_mapping": {"type": "object", "additionalProperties": {"type": "array", "minItems": 1,
                                                                          "items": S}}}}
 
+TEST_PLAN_SCHEMA = {
+    "type": "object", "required": ["scenarios"], "additionalProperties": False,
+    "properties": {
+        "scenarios": {"type": "array", "minItems": 1, "maxItems": 10, "items": {
+            "type": "object", "required": ["criteria", "steps"], "additionalProperties": False,
+            "properties": {
+                "criteria": {"type": "array", "minItems": 1, "items": S},
+                "steps": {"type": "array", "minItems": 1, "maxItems": 12, "items": {
+                    "type": "object", "required": ["op"], "properties": {
+                        "op": {"type": "string", "enum": sorted(["call", "construct", "method", "assert_return",
+                            "assert_output", "assert_exit_code", "assert_raises", "assert_attribute", "cli"])},
+                        "target_id": S, "args": {"type": "array"}, "kwargs": {"type": "object"},
+                        "store": S, "method": S, "actual": S, "attribute": S, "exception": S, "expected": {},
+                    }},
+                }},
+            },
+        },
+    },
+}
+
 EDITS_SCHEMA = {
     "type": "object", "required": ["edits", "summary"],
     "properties": {
         "summary": S,
         "edits": {"type": "array", "minItems": 1, "maxItems": 12, "items": {
-            "type": "object", "required": ["path", "operation"],
-            "properties": {"path": S, "operation": {"type": "string", "enum": ["replace", "create"]},
+            "type": "object", "required": ["operation"],
+            "properties": {"path": S, "operation": {"type": "string", "enum": ["replace", "create",
+                                                                                     "replace_function_body",
+                                                                                     "insert_after_symbol",
+                                                                                     "insert_class_member",
+                                                                                     "add_parameter"]},
                            "search": {"type": "string"}, "replace": {"type": "string"},
-                           "content": {"type": "string"}}}}}}
+                           "content": {"type": "string"}, "symbol_id": S, "body": {"type": "string"},
+                           "block": {"type": "string"}, "parameter": S, "default": {},
+                           "annotation": S}}}}}

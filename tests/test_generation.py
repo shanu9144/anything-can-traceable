@@ -4,6 +4,7 @@ and no Harbor execution happen in this file."""
 from __future__ import annotations
 
 import json
+import hashlib
 import subprocess
 from pathlib import Path
 
@@ -13,8 +14,9 @@ from anything_can_traceable.evidence import RunRecorder, verify_manifest
 from anything_can_traceable.generation import models as M
 from anything_can_traceable.generation import discovery, novelty, specification, test_generator
 from anything_can_traceable.generation.pipeline import GenerationRun, GenerationSettings, load_previous
-from anything_can_traceable.generation.solution_generator import EditError, Workspace
+from anything_can_traceable.generation.solution_generator import EditError, Workspace, symbol_edit_contract
 from anything_can_traceable.llm import client as C
+from anything_can_traceable.llm import StageModelRouter
 from anything_can_traceable.llm import prompts
 from anything_can_traceable.llm.schemas import CANDIDATES_SCHEMA, SchemaError, extract_json, validate
 
@@ -118,6 +120,49 @@ def test_malformed_then_valid_is_retried(tmp_path):
     assert "rejected by the validator" in t.requests[1][2]["messages"][-1]["content"]
 
 
+def test_ollama_truncation_status_is_rejected_even_if_partial_content_is_valid_json(tmp_path):
+    transport = FakeTransport([
+        (200, {}, json.dumps({"model": "qwen2.5-coder:3b", "done": True, "done_reason": "length",
+                             "message": {"content": '{"x": 1}'}})),
+    ])
+    client = C.LLMClient(C.LLMSettings(provider="ollama", base_url="http://127.0.0.1:11434/v1",
+                                        model="qwen2.5-coder:3b", max_retries=0), transport=transport)
+    with pytest.raises(C.LLMError, match="truncated"):
+        client.complete_json("test_plan", [{"role": "user", "content": "return JSON"}], SCHEMA)
+
+
+def test_stage_model_router_uses_configured_local_model_and_shared_budget():
+    transport = FakeTransport([(200, {}, json.dumps({"model": "local-test-model", "done": True,
+                                                     "message": {"content": '{"x": 1}'}}))])
+    settings = C.LLMSettings(provider="ollama", base_url="http://127.0.0.1:11434/v1", model="default",
+                             request_budget=2)
+    router = StageModelRouter(settings, {"test_generation": "local-test-model"}, transport=transport)
+    value, _ = router.complete_json("test_plan", [{"role": "user", "content": "q"}], SCHEMA)
+    assert value == {"x": 1}
+    assert transport.requests[0][2]["model"] == "local-test-model"
+    assert router.describe()["stage_models"]["test_generation"] == "local-test-model"
+
+
+def test_stage_model_router_enforces_remaining_global_budget_with_cumulative_stage_calls():
+    transport = FakeTransport([
+        (200, {}, json.dumps({"model": "local-test-model", "done": True, "message": {"content": '{"x": 1}'}})),
+        (200, {}, json.dumps({"model": "local-test-model", "done": True, "message": {"content": '{"x": 2}'}})),
+    ])
+    settings = C.LLMSettings(provider="ollama", base_url="http://127.0.0.1:11434/v1", model="default",
+                             request_budget=2)
+    router = StageModelRouter(settings, {"test_generation": "local-test-model"}, transport=transport)
+    assert router.complete_json("test_plan", [{"role": "user", "content": "q"}], SCHEMA)[0] == {"x": 1}
+    assert router.complete_json("test_plan", [{"role": "user", "content": "q"}], SCHEMA)[0] == {"x": 2}
+    assert router.requests_made == 2
+
+
+def test_python_reply_extraction_discards_trailing_model_prose():
+    source = test_generator.source_from_reply("```python\ndef test_x():\n    assert True\n```\nExplanation after code.")
+    assert source == "def test_x():\n    assert True\n"
+    with pytest.raises(SchemaError, match="syntax error"):
+        test_generator.source_from_reply("```python\ndef test_x():\n    assert\n```\nExplanation")
+
+
 def test_retry_limit_and_transient_errors(tmp_path):
     t = FakeTransport([reply("", status=429)] + [reply("nope")] * 3)
     client = C.LLMClient(settings(tmp_path, max_retries=3), transport=t)
@@ -156,8 +201,9 @@ def test_reasoning_exhaustion_is_diagnosed_and_effort_sent(tmp_path):
 
 
 def test_schema_validation():
+    validate({"candidates": []}, CANDIDATES_SCHEMA)
     with pytest.raises(SchemaError):
-        validate({"candidates": []}, CANDIDATES_SCHEMA)
+        validate({"candidates": [{}]}, CANDIDATES_SCHEMA)
     assert extract_json('prose {"a": 1} trailing') == {"a": 1}
     with pytest.raises(SchemaError):
         extract_json("no json here")
@@ -224,6 +270,15 @@ def test_candidate_validation_rejections(change, fragment):
     assert any(fragment in p for p in problems), problems
 
 
+def test_candidate_documentation_requirements_are_rejected_without_being_dropped():
+    candidate = proposal(acceptance_criteria=["runtime behavior", "Update the README for the feature"])
+    problems, _ = discovery.validate_candidate(candidate, StubIntel(), INVENTORY)
+    assert any("documentation acceptance criteria" in item for item in problems)
+    candidate = proposal(documentation_deliverables=["Add a README section"])
+    problems, _ = discovery.validate_candidate(candidate, StubIntel(), INVENTORY)
+    assert any("documentation deliverables" in item for item in problems)
+
+
 def test_novelty_rejects_existing_and_upstream_and_duplicates():
     intel = StubIntel()
     existing = proposal(public_api_changes=[{"name": "click.utils.echo", "kind": "new_function", "description": "d"}])
@@ -261,6 +316,52 @@ def test_spec_freeze_hash_is_stable_and_sensitive():
         specification.check_spec({**SPEC, "acceptance_criteria": [{"id": "AC1", "text": "a"}] * 2})
 
 
+def test_spec_must_keep_new_parameter_bound_to_owning_callable():
+    candidate = {"public_api_changes": [{"name": "click.core.Option.__init__:envvar_prefix",
+                                         "kind": "new_parameter"}]}
+    collapsed = {**SPEC, "public_interface": [{"name": "Option", "signature": "Option(envvar_prefix: str)",
+                                                 "description": "new option prefix"}]}
+    with pytest.raises(SchemaError, match="preserve the new parameter contract"):
+        specification.check_spec(collapsed, candidate)
+    precise = {**SPEC, "public_interface": [{"name": "Option.__init__",
+                                               "signature": "Option.__init__(envvar_prefix: str)",
+                                               "description": "new option prefix"}]}
+    specification.check_spec(precise, candidate)
+    docs_only = {**precise, "acceptance_criteria": [{"id": "AC1", "text": "The parameter is documented."}]}
+    with pytest.raises(SchemaError, match="documentation changes are outside"):
+        specification.check_spec(docs_only, candidate)
+
+
+def test_spec_host_composition_preserves_requirements_and_host_owned_contract():
+    candidate = {**proposal(), "motivation": "Expose quiet output control"}
+    requirements = [{"candidate_requirement": criterion, "acceptance_requirement": "The API supports the behavior",
+                     "scenario": f"When {criterion}", "expected_outcome": "The observable result matches"}
+                    for criterion in candidate["acceptance_criteria"]]
+    response = {"proposed_behaviour": "Add quiet output control", "requirements": requirements,
+                "boundary_conditions": [], "error_behaviour": [], "backward_compatibility": [],
+                "out_of_scope": [], "documentation_deliverables": []}
+    host = {"baseline_commit": "a" * 40, "source_references": [{"symbol": "click.utils.echo"}],
+            "public_interface": [{"name": "click.utils.echo", "signature": "def echo(message=None)",
+                                  "description": "Adds quiet behavior", "parameter_contract": {
+                                      "owner": "click.utils.echo", "name": "quiet",
+                                      "existing_signature": "def echo(message=None)",
+                                      "permitted_operation": "add_parameter"}}],
+            "symbols": [{"id": "click.utils.echo", "symbol_kind": "function",
+                         "signature": "def echo(message=None)",
+                         "permitted_operations": ["replace_function_body", "insert_after_symbol", "add_parameter"]}],
+            "implementation_boundaries": ["src/click/utils.py"], "acceptance_criterion_ids": ["AC01", "AC02"],
+            "documentation_policy": "source_only"}
+    spec = specification.finalize_spec(candidate, response, host)
+    assert spec["host_contract"] == host
+    assert spec["public_interface"][0]["signature"] == "def echo(message=None)"
+    assert [item["id"] for item in spec["acceptance_criteria"]] == ["AC01", "AC02"]
+    assert [item["candidate_requirement"] for item in spec["acceptance_requirements"]] == candidate["acceptance_criteria"]
+    with pytest.raises(SchemaError, match="preserve every candidate acceptance criterion"):
+        specification.finalize_spec(candidate, {**response, "requirements": requirements[:1]}, host)
+    with pytest.raises(SchemaError, match="documentation deliverables are prohibited"):
+        specification.finalize_spec(candidate, {**response, "documentation_deliverables": ["README"]}, host)
+
+
 def test_test_and_solution_contexts_are_separated():
     bundle = {"symbols": [], "related": [], "documentation": [],
               "tests": [{"node_id": "tests/t.py::x", "text": "EXISTING_TEST_MARKER"}]}
@@ -269,6 +370,28 @@ def test_test_and_solution_contexts_are_separated():
     assert "EXISTING_TEST_MARKER" in test_prompt  # tests may see existing repository tests
     assert "EXISTING_TEST_MARKER" not in solution_prompt  # the solution sees no tests at all
     assert "feature.patch" not in test_prompt and "edits" not in test_prompt.split("Specification")[0]
+
+
+def test_solution_prompt_receives_ast_scoped_operations_and_callable_contract():
+    bundle = {"symbols": [
+        {"id": "click.core.Option", "path": "src/click/core.py", "lines": [1, 4],
+         "representation": "full_source", "text": "class Option:\n    def __init__(self):\n        pass\n",
+         "ast_kind": "class", "ast_signature": "class Option:",
+         "permitted_operations": ["insert_after_symbol", "insert_class_member"]},
+        {"id": "click.core.Option.__init__", "path": "src/click/core.py", "lines": [2, 3],
+         "representation": "full_source", "text": "def __init__(self, **attrs):\n    pass\n",
+         "ast_kind": "function", "ast_signature": "def __init__(self, **attrs):",
+         "permitted_operations": ["replace_function_body", "insert_after_symbol", "add_parameter"]}],
+        "implementation_contract": [{"callable": "Option.__init__", "added_parameter": "envvar_prefix",
+                                     "parameter_contract": {"name": "envvar_prefix", "annotation": "str",
+                                                             "default": "None"}}]}
+    prompt = prompts.solution(SPEC, {"src/click/core.py": "1| class Option:"}, bundle)[1]["content"]
+    assert "Option.__init__" in prompt and "envvar_prefix" in prompt
+    allowlist = prompt.split("Host-resolved symbol allowlist (IDs are the only valid symbol references):\n", 1)[1]
+    allowlist = json.loads(allowlist.split("\n\nSource files:", 1)[0])
+    by_kind = {item["ast_kind"]: item["permitted_operations"] for item in allowlist}
+    assert "replace_function_body" not in by_kind["class"]
+    assert "add_parameter" in by_kind["function"]
 
 
 # ------------------------------------------------------------------ generated tests
@@ -381,6 +504,176 @@ def test_workspace_generates_patch_and_leaves_repo_unchanged(repo, tmp_path):
     assert changed == ["src/click/extra.py", "src/click/utils.py"] and "+    return None if message" in patch
     assert (root / "src/click/utils.py").read_text() == "def echo(message=None):\n    return message\n"
     assert git(root, "status", "--porcelain") == "" and not (tmp_path / "ws").exists()
+
+
+def test_workspace_size_limit_counts_added_implementation_bytes(repo, tmp_path):
+    root, sha = repo
+    ws = Workspace.create(root, sha, tmp_path / "ws")
+    try:
+        ws.apply([{"path": "src/click/utils.py", "operation": "replace", "search": "    return message\n",
+                   "replace": "    return 1\n"}])
+        patch, _ = ws.diff(max_implementation_bytes=20)
+        assert "+    return 1" in patch
+    finally:
+        ws.close()
+
+
+def test_workspace_rejects_unrelated_or_too_many_changed_symbols(repo, tmp_path):
+    root, sha = repo
+    edit = {"path": "src/click/utils.py", "operation": "replace", "search": "    return message\n",
+            "replace": "    return str(message)\n"}
+    ws = Workspace.create(root, sha, tmp_path / "ws")
+    try:
+        ws.apply([edit])
+        with pytest.raises(EditError, match="unrelated symbols"):
+            ws.diff(allowed_symbols={"click.utils.other"})
+    finally:
+        ws.close()
+    ws = Workspace.create(root, sha, tmp_path / "ws2")
+    try:
+        ws.apply([edit])
+        with pytest.raises(EditError, match="implementation symbols"):
+            ws.diff(max_changed_symbols=0)
+    finally:
+        ws.close()
+
+
+def test_workspace_replaces_function_body_by_verified_host_symbol(repo, tmp_path):
+    root, sha = repo
+    source = "def echo(message=None):\n    return message\n"
+    symbol = {"S-host": {"id": "click.utils.echo", "name": "echo", "path": "src/click/utils.py",
+                         "lines": [1, 2], "sha256": hashlib.sha256(source.encode()).hexdigest()}}
+    ws = Workspace.create(root, sha, tmp_path / "ws")
+    try:
+        ws.apply([{"path": "src/click/utils.py", "operation": "replace_function_body", "symbol_id": "S-host",
+                   "body": "return None if message is None else str(message)"}], symbols=symbol,
+                 allowed_files={"src/click/utils.py"})
+        assert (ws.path / "src/click/utils.py").read_text() == \
+            "def echo(message=None):\n    return None if message is None else str(message)\n"
+    finally:
+        ws.close()
+
+
+def test_workspace_resolves_decorated_symbol_boundary(repo, tmp_path):
+    root, _ = repo
+    source = "@property\ndef echo(self):\n    return 1\n"
+    (root / "src/click/utils.py").write_text(source, newline="\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "decorated baseline")
+    sha = git(root, "rev-parse", "HEAD")
+    symbol = {"S-host": {"id": "click.utils.echo", "name": "echo", "path": "src/click/utils.py",
+                         "lines": [1, 3], "sha256": hashlib.sha256(source.encode()).hexdigest()}}
+    ws = Workspace.create(root, sha, tmp_path / "ws")
+    try:
+        ws.apply([{"path": "src/click/utils.py", "operation": "replace_function_body", "symbol_id": "S-host",
+                   "body": "return 2"}], symbols=symbol, allowed_files={"src/click/utils.py"})
+        assert (ws.path / "src/click/utils.py").read_text() == "@property\ndef echo(self):\n    return 2\n"
+    finally:
+        ws.close()
+
+
+def test_workspace_rejects_unknown_or_modified_symbol_identity(repo, tmp_path):
+    root, sha = repo
+    source = "def echo(message=None):\n    return message\n"
+    symbol = {"S-host": {"id": "click.utils.echo", "name": "echo", "path": "src/click/utils.py",
+                         "lines": [1, 2], "sha256": hashlib.sha256(b"different source").hexdigest()}}
+    ws = Workspace.create(root, sha, tmp_path / "ws")
+    try:
+        edit = {"path": "src/click/utils.py", "operation": "replace_function_body", "symbol_id": "S-host",
+                "body": "return 1"}
+        with pytest.raises(EditError, match="source identity changed"):
+            ws.apply([edit], symbols=symbol, allowed_files={"src/click/utils.py"})
+        edit["symbol_id"] = "S-unknown"
+        with pytest.raises(EditError, match="unknown host symbol id"):
+            ws.apply([edit], symbols=symbol, allowed_files={"src/click/utils.py"})
+    finally:
+        ws.close()
+
+
+def test_workspace_inserts_a_block_after_verified_symbol(repo, tmp_path):
+    root, sha = repo
+    source = "def echo(message=None):\n    return message\n"
+    symbol = {"S-host": {"id": "click.utils.echo", "name": "echo", "path": "src/click/utils.py",
+                         "lines": [1, 2], "sha256": hashlib.sha256(source.encode()).hexdigest()}}
+    ws = Workspace.create(root, sha, tmp_path / "ws")
+    try:
+        ws.apply([{"path": "src/click/utils.py", "operation": "insert_after_symbol", "symbol_id": "S-host",
+                   "block": "def added():\n    return 1"}], symbols=symbol,
+                 allowed_files={"src/click/utils.py"})
+        assert (ws.path / "src/click/utils.py").read_text().endswith("\ndef added():\n    return 1\n")
+    finally:
+        ws.close()
+
+
+def test_symbol_edit_operations_follow_the_actual_ast_kind():
+    class_symbol = {"id": "click.core.Option", "text": "class Option:\n    pass\n"}
+    method_symbol = {"id": "click.core.Option.__init__",
+                     "text": "def __init__(self, value=None):\n    self.value = value\n"}
+    class_contract = symbol_edit_contract(class_symbol)
+    method_contract = symbol_edit_contract(method_symbol)
+    assert class_contract["ast_kind"] == "class"
+    assert "replace_function_body" not in class_contract["permitted_operations"]
+    assert "insert_class_member" in class_contract["permitted_operations"]
+    assert method_contract["ast_kind"] == "function"
+    assert "add_parameter" in method_contract["permitted_operations"]
+    assert method_contract["ast_signature"].startswith("def __init__(self, value=None)")
+
+
+def test_workspace_adds_parameter_to_verified_function(repo, tmp_path):
+    root, sha = repo
+    source = "def echo(message=None):\n    return message\n"
+    symbol = {"S-host": {"id": "click.utils.echo", "name": "echo", "path": "src/click/utils.py",
+                         "lines": [1, 2], "sha256": hashlib.sha256(source.encode()).hexdigest()}}
+    ws = Workspace.create(root, sha, tmp_path / "ws")
+    try:
+        ws.apply([{"operation": "add_parameter", "symbol_id": "S-host", "parameter": "prefix",
+                   "default": None, "annotation": "str | None"}], symbols=symbol,
+                 allowed_files={"src/click/utils.py"})
+        result = (ws.path / "src/click/utils.py").read_text()
+        assert result == "def echo(message=None, prefix: str | None = None):\n    return message\n"
+    finally:
+        ws.close()
+
+
+def test_workspace_rejects_function_body_edit_on_class(repo, tmp_path):
+    root, _ = repo
+    source = "class Echo:\n    value = 1\n"
+    (root / "src/click/utils.py").write_text(source, newline="\n")
+    git(root, "add", "-A"); git(root, "commit", "-qm", "class symbol baseline")
+    sha = git(root, "rev-parse", "HEAD")
+    symbol = {"S-class": {"id": "click.utils.Echo", "name": "Echo", "path": "src/click/utils.py",
+                           "lines": [1, 2], "sha256": hashlib.sha256(source.encode()).hexdigest()}}
+    ws = Workspace.create(root, sha, tmp_path / "ws")
+    try:
+        with pytest.raises(EditError, match="not allowed for AST symbol kind ClassDef"):
+            ws.apply([{"operation": "replace_function_body", "symbol_id": "S-class", "body": "pass"}],
+                     symbols=symbol, allowed_files={"src/click/utils.py"})
+    finally:
+        ws.close()
+
+
+def test_workspace_applies_multiple_symbol_edits_to_one_file_from_baseline_identity(repo, tmp_path):
+    root, _ = repo
+    source = "def echo(message=None):\n    return message\n\ndef size(message):\n    return len(message)\n"
+    (root / "src/click/utils.py").write_text(source, newline="\n")
+    git(root, "add", "-A"); git(root, "commit", "-qm", "two symbols baseline")
+    sha = git(root, "rev-parse", "HEAD")
+    symbols = {
+        "S-echo": {"id": "click.utils.echo", "name": "echo", "path": "src/click/utils.py", "lines": [1, 2],
+                   "sha256": hashlib.sha256("def echo(message=None):\n    return message\n".encode()).hexdigest()},
+        "S-size": {"id": "click.utils.size", "name": "size", "path": "src/click/utils.py", "lines": [4, 5],
+                   "sha256": hashlib.sha256("def size(message):\n    return len(message)\n".encode()).hexdigest()},
+    }
+    ws = Workspace.create(root, sha, tmp_path / "ws")
+    try:
+        ws.apply([
+            {"operation": "replace_function_body", "symbol_id": "S-echo", "body": "return str(message)"},
+            {"operation": "replace_function_body", "symbol_id": "S-size", "body": "return len(str(message))"},
+        ], symbols=symbols, allowed_files={"src/click/utils.py"})
+        assert (ws.path / "src/click/utils.py").read_text().endswith(
+            "def echo(message=None):\n    return str(message)\n\ndef size(message):\n    return len(str(message))\n")
+    finally:
+        ws.close()
 
 
 @pytest.mark.parametrize("edit, fragment", [
@@ -516,7 +809,7 @@ def test_solution_repair_limit_and_disclosure(tmp_path, monkeypatch):
         run._move(cand, state, "simulated")
     calls = []
 
-    def failing_attempt(c, spec, files, bundle, filename, source, ids, adir, diagnostics):
+    def failing_attempt(c, spec, files, bundle, filename, source, ids, adir, diagnostics, **kwargs):
         calls.append(diagnostics)
         return {"ok": False, "category": M.ORACLE_FAILURE, "disclosed": ["feature failure: t.py::a (failed): boom"],
                 "diagnostics": "Failing checks: t.py::a"}

@@ -11,7 +11,7 @@ import os
 import time
 import urllib.error
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -119,6 +119,7 @@ class CallRecord:
     response_sha256: str | None
     request: list[dict] = field(default_factory=list)
     response_text: str | None = None
+    completion_status: str | None = None
     gateway_request_id: str | None = None   # x-request-id header; key for GET /generation?id=
     cost_usd: float | None = None           # usage.cost, absent for Idempotency-Key requests
     ignored_parameters: Any = None          # informational x-experiential-ignored-parameters body field
@@ -255,6 +256,13 @@ class LLMClient:
                 self.sink(record)
                 continue
             record.model_reported = data.get("model")
+            if self.settings.provider == "ollama":
+                record.completion_status = data.get("done_reason") or ("complete" if data.get("done") else None)
+            else:
+                try:
+                    record.completion_status = data["choices"][0].get("finish_reason")
+                except (KeyError, IndexError, TypeError):
+                    record.completion_status = None
             lowered = {k.lower(): v for k, v in (resp_headers or {}).items()}
             record.gateway_request_id = lowered.get("x-request-id")
             record.request_id = data.get("id") or record.gateway_request_id
@@ -269,6 +277,16 @@ class LLMClient:
             record.ignored_parameters = data.get("x-experiential-ignored-parameters")
             record.response_text = self._redact(content)
             record.response_sha256 = hashlib.sha256(content.encode()).hexdigest()
+            if record.completion_status in {"length", "max_tokens"}:
+                record.status = "invalid_response"
+                record.error = "model completion ended at the output token limit; response may be truncated"
+                last_error = record.error
+                self.sink(record)
+                conversation = list(messages) + [
+                    {"role": "assistant", "content": content[:6000]},
+                    {"role": "user", "content": "The prior response was truncated at the output limit. Return a "
+                                                        "complete JSON object within the token budget."}]
+                continue
             details = (record.usage or {}).get("completion_tokens_details") or {}
             if not content.strip() and details.get("reasoning_tokens") and \
                     details.get("reasoning_tokens") >= (record.usage or {}).get("completion_tokens", 0):
@@ -303,3 +321,72 @@ class LLMClient:
             return parsed, records
         raise LLMError(f"{stage}: no valid response after {len(records)} attempts; last error: {last_error}",
                        "structured_response")
+
+
+class StageModelRouter:
+    """Route generation stages to configured models while sharing one request budget and evidence sink."""
+    def __init__(self, settings: LLMSettings, models: dict[str, str], sink=None,
+                 transport: Transport | None = None):
+        self.settings = settings
+        self.models = {key: value for key, value in models.items() if value}
+        self._configured_transport = transport
+        self.clients = {name: LLMClient(replace(settings, model=model), transport=transport)
+                        for name, model in self.models.items()}
+        self.default = LLMClient(settings, transport=transport)
+        self._sink = sink or (lambda record: None)
+        self.sink = self._sink
+
+    @property
+    def requests_made(self) -> int:
+        return self.default.requests_made + sum(c.requests_made for c in self.clients.values())
+
+    @property
+    def sink(self):
+        return self._sink
+
+    @sink.setter
+    def sink(self, value):
+        self._sink = value
+        if hasattr(self, "default"):
+            self.default.sink = value
+            for client in self.clients.values():
+                client.sink = value
+
+    def describe(self) -> dict:
+        return {**self.default.describe(), "stage_models": dict(self.models)}
+
+    def _release_other_ollama_models(self, selected_model: str) -> None:
+        """Free inactive configured Ollama models before switching to a different local model."""
+        if self.settings.provider != "ollama" or self._configured_transport is not None:
+            return
+        models = set(self.models.values()) | {self.default.endpoint.model}
+        inactive = models - {selected_model}
+        if not inactive:
+            return
+        url = self.default.endpoint.base_url.removesuffix("/v1").rstrip("/") + "/api/generate"
+        headers = {"Content-Type": "application/json", "User-Agent": "anything-can-traceable/0.0.1"}
+        for model in sorted(inactive):
+            try:
+                self.default.transport(url, headers, {"model": model, "keep_alive": 0}, timeout=10)
+            except (urllib.error.URLError, TimeoutError, OSError):
+                # The selected request remains authoritative; provider errors are recorded there.
+                continue
+
+    def complete_json(self, stage: str, *args, **kwargs):
+        if self.requests_made >= self.settings.request_budget:
+            raise LLMError(f"model request budget ({self.settings.request_budget}) exhausted", "budget")
+        route = ("discovery" if stage.startswith("discovery:") else
+                 "test_generation" if stage == "test_plan" or stage == "tests" else
+                 "implementation" if stage in {"solution", "specification", "novelty_review"} else None)
+        client = self.clients.get(route, self.default)
+        self._release_other_ollama_models(client.endpoint.model)
+        remaining = self.settings.request_budget - self.requests_made
+        original = client.settings
+        # Each routed client keeps its own cumulative request counter; add it to the current
+        # remaining global capacity before asking that client to enforce its local limit.
+        client.settings = replace(self.settings, model=client.endpoint.model,
+                                  request_budget=client.requests_made + remaining)
+        try:
+            return client.complete_json(stage, *args, **kwargs)
+        finally:
+            client.settings = original

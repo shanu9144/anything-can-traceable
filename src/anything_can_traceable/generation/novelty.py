@@ -22,6 +22,10 @@ def _split_api_name(name: str) -> tuple[str, str | None]:
 def deterministic_checks(proposal: dict, intel: Intelligence, others: list[dict], known: list[dict]) -> dict:
     """Exact-match/structural evidence. 'blocking' findings reject; 'concerns' are recorded."""
     blocking, concerns, evidence = [], [], []
+    current = " ".join(proposal.get("current_behaviour", "").lower().split())
+    proposed = " ".join(proposal.get("proposed_behaviour", "").lower().split())
+    if not current or not proposed or current == proposed:
+        blocking.append(f"{FEATURE_EXISTS}: current and requested behaviour are not clearly distinguished")
     upstream = intel.upstream
     up_by_id = {s["id"]: s for s in upstream.get("symbols", [])}
     for change in proposal["public_api_changes"]:
@@ -70,7 +74,7 @@ def deterministic_checks(proposal: dict, intel: Intelligence, others: list[dict]
 
 
 def model_review(proposal: dict, intel: Intelligence, client) -> dict:
-    """Model-based semantic review over evidence titles/signatures only (never upstream implementation code)."""
+    """Compare the proposal against retrieved baseline implementation, docs, tests, and upstream evidence."""
     terms = set(tokens(proposal["title"] + " " + proposal["proposed_behaviour"]))
     baseline_hits = []
     for q, sym in sorted(intel.symbols.items()):
@@ -81,9 +85,20 @@ def model_review(proposal: dict, intel: Intelligence, client) -> dict:
     upstream_hits = {"symbols": [{"id": s["id"], "state": s["state"], "signature": s.get("signature")}
                                  for s in screen.get("symbols", [])],
                      "changelog": [e["text"][:300] for e in screen.get("changelog_entries", [])]}
+    context = intel.context(query=proposal["title"] + " " + proposal["current_behaviour"] + " " +
+                            proposal["proposed_behaviour"], max_chars=4000)
+    baseline_context = {
+        "symbols": [{"id": s["id"], "signature": s.get("signature"), "text": s.get("text", "")[:1200]}
+                    for s in context.get("symbols", [])[:5]],
+        "existing_tests": [{"id": t["node_id"], "text": t.get("text", "")[:1000]}
+                            for t in context.get("tests", [])[:5]],
+        "documentation": [{"id": d["id"], "title": d["title"], "text": d.get("text", "")[:1200]}
+                          for d in context.get("documentation", [])[:5]],
+    }
     reply, calls = client.complete_json("novelty_review", prompts.novelty_review(
-        proposal, upstream_hits, baseline_hits[:25]), NOVELTY_REVIEW_SCHEMA)
+        proposal, upstream_hits, baseline_hits[:25], baseline_context), NOVELTY_REVIEW_SCHEMA)
     return {"method": "model_semantic_review (not proof)", "verdict": reply["verdict"],
             "reasoning": reply["reasoning"], "concerns": reply["concerns"],
             "request_ids": [c.request_id for c in calls], "evidence_shown": {
-                "baseline_symbols": [h["symbol"] for h in baseline_hits[:25]], "upstream": upstream_hits}}
+                "baseline_symbols": [h["symbol"] for h in baseline_hits[:25]], "baseline_context": baseline_context,
+                "upstream": upstream_hits}}

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..config import Config, ConfigError
-from .client import LLMClient, LLMConfigError, LLMError, LLMSettings
+from .client import LLMClient, LLMConfigError, LLMError, LLMSettings, StageModelRouter
 
 _FIELDS = {"provider": str, "base_url": str, "model": str, "auth_env_var": str, "base_url_env": str,
            "model_env": str, "env_file": str, "timeout_seconds": int, "max_retries": int,
@@ -94,5 +94,5 @@ def settings_from_config(cfg: Config) -> LLMSettings:
     return settings
 
 
-__all__ = ["AuditorConfig", "LLMClient", "LLMConfigError", "LLMError", "LLMSettings",
+__all__ = ["AuditorConfig", "LLMClient", "LLMConfigError", "LLMError", "LLMSettings", "StageModelRouter",
            "auditor_from_config", "settings_from_config"]

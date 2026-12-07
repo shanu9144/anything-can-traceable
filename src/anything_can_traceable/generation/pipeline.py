@@ -6,6 +6,7 @@ Model outputs are untrusted inputs. Acceptance is decided only by deterministic 
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import shutil
 import tempfile
@@ -33,9 +34,40 @@ from .models import (BLOCKED, BROKEN_COLLECTION, ENVIRONMENT_FAILURE, FEATURE_EX
                      TESTS_GENERATED, Candidate, apply_audit_result, mark_mechanical, route_mechanical_failure,
                      sha256_json, transition)
 from .sandbox import Sandbox, SandboxError, baseline_image
-from .solution_generator import EditError, Workspace, generate_edits, source_excerpts
+from .solution_generator import EditError, Workspace, generate_edits, source_excerpts, symbol_edit_contract
+from .identifiers import evidence_id
+from .risk import DEFAULT_WEIGHTS, score_candidate, validate_weights
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_INCOMPLETE = 0, 1, 2, 3
+
+
+def _parameter_contract(interface: dict, candidate: dict | None = None) -> dict | None:
+    name = interface.get("name", "")
+    parameter = name.rsplit(":", 1)[1] if ":" in name else None
+    if parameter is None and candidate:
+        owner = name.removeprefix("click.")
+        for change in candidate.get("public_api_changes", []):
+            target = change.get("name", "")
+            if ":" not in target:
+                continue
+            target_owner, target_parameter = target.rsplit(":", 1)
+            target_suffix = ".".join(target_owner.split(".")[-2:])
+            if owner.endswith(target_suffix):
+                parameter = target_parameter
+                break
+    if parameter is None:
+        return None
+    signature = interface.get("signature", "")
+    match = re.search(rf"\b{re.escape(parameter)}\s*(?::\s*([^,)=]+))?\s*(?:=\s*([^,)]+))?", signature)
+    if not match:
+        return {"name": parameter, "signature": signature, "parse_status": "not_resolved"}
+    prefix = signature[:match.start()]
+    keyword_only = bool(re.search(r"\*\s*,[^)]*$", prefix))
+    return {"name": parameter, "annotation": (match.group(1) or "").strip() or None,
+            "has_default": match.group(2) is not None,
+            "default": (match.group(2) or "").strip() or None,
+            "passing_mode": "keyword_only" if keyword_only else "positional_or_keyword",
+            "parse_status": "resolved"}
 
 
 @dataclass
@@ -50,22 +82,28 @@ class GenerationSettings:
     repair_limit: int = 2
     context_chars: int = 9000
     max_changed_files: int = 3
+    max_changed_symbols: int = 2
     max_implementation_bytes: int = 24000
     output_token_budget: int = 4000
     model_request_budget: int = 40
     deadline_seconds: int = 7200
     cleanup_containers: bool = False
+    risk_max_score: float = 40.0
+    risk_weights: dict = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
 
 
 PROFILE_DEFAULTS = {
-    "constrained": {"max_complexity": "low", "pool_size": 4, "per_area": 1, "max_candidates": 2, "repair_limit": 1,
-                    "context_chars": 5000, "max_changed_files": 2, "max_implementation_bytes": 12000,
+    "constrained": {"max_complexity": "low", "pool_size": 3, "per_area": 1, "max_candidates": 2, "repair_limit": 1,
+                    "context_chars": 5000, "max_changed_files": 2, "max_changed_symbols": 2,
+                    "max_implementation_bytes": 12000,
                     "output_token_budget": 2500, "model_request_budget": 24, "deadline_seconds": 3600},
     "standard": {"max_complexity": "medium", "pool_size": 8, "per_area": 2, "max_candidates": 4, "repair_limit": 2,
-                 "context_chars": 9000, "max_changed_files": 3, "max_implementation_bytes": 24000,
+                 "context_chars": 9000, "max_changed_files": 3, "max_changed_symbols": 3,
+                 "max_implementation_bytes": 24000,
                  "output_token_budget": 4000, "model_request_budget": 60, "deadline_seconds": 7200},
     "advanced": {"max_complexity": "high", "pool_size": 12, "per_area": 2, "max_candidates": 8, "repair_limit": 3,
-                 "context_chars": 12000, "max_changed_files": 5, "max_implementation_bytes": 40000,
+                 "context_chars": 12000, "max_changed_files": 5, "max_changed_symbols": 5,
+                 "max_implementation_bytes": 40000,
                  "output_token_budget": 8000, "model_request_budget": 100, "deadline_seconds": 14400},
 }
 
@@ -89,7 +127,8 @@ def generation_settings(cfg: Config, profile: str | None = None) -> GenerationSe
         elif not isinstance(value, int) or isinstance(value, bool) or value < 1:
             raise ValueError(f"generation.profiles.{selected}.{key} must be a positive integer")
         values[key] = value
-    for key in ("max_candidates", "repair_limit", "context_chars", "max_changed_files", "max_implementation_bytes",
+    for key in ("max_candidates", "repair_limit", "context_chars", "max_changed_files", "max_changed_symbols",
+                "max_implementation_bytes",
                 "output_token_budget", "model_request_budget", "deadline_seconds"):
         if key in raw and key in allowed:
             value = raw[key]
@@ -100,6 +139,14 @@ def generation_settings(cfg: Config, profile: str | None = None) -> GenerationSe
         if raw["max_complexity"] not in ("low", "medium", "high"):
             raise ValueError("generation.max_complexity must be low, medium, or high")
         values["max_complexity"] = raw["max_complexity"]
+    risk_cfg = raw.get("risk", {})
+    if not isinstance(risk_cfg, dict) or set(risk_cfg) - {"max_score", "weights"}:
+        raise ValueError("[generation.risk] supports only max_score and weights")
+    max_score = risk_cfg.get("max_score", 40.0)
+    if not isinstance(max_score, (int, float)) or isinstance(max_score, bool) or not 0 <= max_score <= 100:
+        raise ValueError("generation.risk.max_score must be a number from 0 to 100")
+    values["risk_max_score"] = float(max_score)
+    values["risk_weights"] = validate_weights(risk_cfg.get("weights", {}))
     return GenerationSettings(**values)
 
 
@@ -145,7 +192,8 @@ class GenerationRun:
         cand.notes.setdefault("durations_seconds", {})[f"rev{cand.revision}:{stage}"] = round(time.monotonic() - t0, 3)
 
     # ------------------------------------------------------------- run setup
-    def record_setup(self, resumed_from: str | None) -> None:
+    def record_setup(self, resumed_from: str | None, resume_candidate: str | None = None,
+                     revisit_rejected: bool = False) -> None:
         command = ["python", "-m", "anything_can_traceable", "generate", "--config", self.s.config_path,
                    "--profile", self.s.profile, "--count", str(self.s.count), "--pool-size", str(self.s.pool_size),
                    "--max-candidates", str(self.s.max_candidates), "--repair-limit", str(self.s.repair_limit),
@@ -153,6 +201,10 @@ class GenerationRun:
                    "--model-request-budget", str(self.s.model_request_budget)]
         if resumed_from:
             command += ["--resume", f"runs/{resumed_from}"]
+            if revisit_rejected:
+                command.append("--revisit-rejected")
+            if resume_candidate:
+                command += ["--resume-candidate", resume_candidate]
         self.rec.write_json("run_config.json", {**self.cfg.to_json(), "command": "generate",
                                                 "resumed_from": resumed_from,
                                                 "reproduction_command": command})
@@ -221,10 +273,16 @@ class GenerationRun:
             problems, refs = discovery.validate_candidate(proposal, self.intel, self.inventory_paths,
                                                           self.s.max_complexity)
             cand.notes["validated_source_references"] = refs
+            risk = score_candidate(proposal, self.intel, self.s.risk_weights)
+            cand.notes["risk_assessment"] = risk
             screening = novelty.deterministic_checks(proposal, self.intel, accepted_props, known)
             self.rec.write_json(f"generation/candidates/{cand.id}/screening.json",
-                                {"validation_problems": problems, "novelty_deterministic": screening})
+                                {"validation_problems": problems, "novelty_deterministic": screening,
+                                 "implementation_risk": risk, "risk_max_score": self.s.risk_max_score})
             blocking = problems + screening["blocking"] + ([] if refs else ["no valid source references"])
+            if risk["score"] > self.s.risk_max_score:
+                blocking.append(f"implementation_risk: score {risk['score']} exceeds constrained threshold "
+                                f"{self.s.risk_max_score}")
             if blocking:
                 self._move(cand, REJECTED, blocking[0], all_reasons=blocking)
                 continue
@@ -239,7 +297,8 @@ class GenerationRun:
         pending = [c for c in self.candidates if c.state == SCREENED]
         rank = {"low": 0, "medium": 1}
         by_area: dict[str, list[Candidate]] = {}
-        for c in sorted(pending, key=lambda c: (rank.get(c.proposal["complexity"], 2), c.id)):
+        for c in sorted(pending, key=lambda c: (c.notes.get("risk_assessment", {}).get("score", 100),
+                                                rank.get(c.proposal["complexity"], 2), c.id)):
             by_area.setdefault(c.capability, []).append(c)
         queue = []
         while any(by_area.values()):
@@ -259,12 +318,15 @@ class GenerationRun:
                               reasoning=review["reasoning"])
         if review["verdict"] == "uncertain":
             cand.notes.setdefault("novelty_concerns", []).append("model review uncertain: " + review["reasoning"][:300])
+            return self._move(cand, REJECTED, "novelty could not be established from baseline and upstream evidence",
+                              reasoning=review["reasoning"], novelty_evidence=review.get("evidence_shown"))
 
         t0 = time.monotonic()
         query = cand.proposal["title"] + " " + cand.proposal["proposed_behaviour"]
         spec_bundle = self.intel.context(query=query, max_chars=self.s.context_chars)
+        host_contract = self._host_spec_contract(cand)
         spec, _ = specification.generate_spec({k: v for k, v in cand.proposal.items() if not k.startswith("_")},
-                                              spec_bundle, self.client)
+                                              spec_bundle, self.client, host_contract)
         frozen, digest = specification.freeze(spec)
         cand.spec_sha256 = digest
         cdir = self._cdir(cand)
@@ -281,10 +343,76 @@ class GenerationRun:
         filename, source, ids, mapping = tests
         self._solution_and_verify(cand, frozen, instruction, filename, source, ids, mapping)
 
+    def _host_spec_contract(self, cand: Candidate) -> dict:
+        """Bind model behavior requests to baseline identities and AST-derived edit permissions."""
+        refs = cand.notes.get("validated_source_references", [])
+        interfaces, symbols = [], {}
+        for change in cand.proposal.get("public_api_changes", []):
+            target = change["name"]
+            owner, separator, parameter = target.partition(":")
+            resolved = self.intel.resolve_symbol(owner)
+            if resolved is None and refs:
+                resolved = refs[0]["symbol"]
+            indexed = self.intel.symbols.get(resolved) if resolved else None
+            signature = indexed.get("signature") if indexed else None
+            interfaces.append({"name": owner, "signature": signature or "", "description": change["description"]})
+            if indexed:
+                text = self.intel.snapshot.lines(indexed["path"], indexed["start_line"], indexed["end_line"])
+                symbol = {"id": resolved, "path": indexed["path"], "text": text}
+                ast_contract = symbol_edit_contract(symbol)
+                symbols[resolved] = {"id": resolved, "path": indexed["path"], "symbol_kind": ast_contract["ast_kind"],
+                                     "signature": ast_contract.get("ast_signature") or signature,
+                                     "permitted_operations": ast_contract["permitted_operations"]}
+            if separator:
+                symbol_contract = symbols.get(resolved, {})
+                if symbol_contract.get("symbol_kind") not in {"function", "async_function"} or \
+                        "add_parameter" not in symbol_contract.get("permitted_operations", []):
+                    raise ValueError(f"new parameter {target} does not resolve to an AST function with add_parameter "
+                                     "permission")
+                interfaces[-1]["parameter_contract"] = {"owner": owner, "name": parameter,
+                                                          "candidate_description": change["description"],
+                                                          "existing_signature": signature,
+                                                          "permitted_operation": "add_parameter"}
+        for ref in refs:
+            resolved = ref["symbol"]
+            if resolved in symbols:
+                continue
+            indexed = self.intel.symbols.get(resolved)
+            if not indexed:
+                continue
+            text = self.intel.snapshot.lines(indexed["path"], indexed["start_line"], indexed["end_line"])
+            ast_contract = symbol_edit_contract({"id": resolved, "path": indexed["path"], "text": text})
+            symbols[resolved] = {"id": resolved, "path": indexed["path"], "symbol_kind": ast_contract["ast_kind"],
+                                 "signature": ast_contract.get("ast_signature") or indexed.get("signature"),
+                                 "permitted_operations": ast_contract["permitted_operations"]}
+        return {"baseline_commit": self.intel.commit, "source_references": refs,
+                "public_api_changes": cand.proposal.get("public_api_changes", []),
+                "public_interface": interfaces, "symbols": list(symbols.values()),
+                "implementation_boundaries": cand.proposal.get("target_files", []),
+                "acceptance_criterion_ids": [f"AC{i:02d}" for i in range(1, len(cand.proposal.get("acceptance_criteria", [])) + 1)],
+                "documentation_policy": "source_only"}
+
     def _tests(self, cand: Candidate, spec: dict):
         cdir = self._cdir(cand)
         bundle = self.intel.context(query=spec["title"] + " " + spec["required_behaviour"],
                                     max_chars=self.s.context_chars)
+        wanted = set()
+        for interface in spec.get("public_interface", []):
+            name = interface["name"].split(":", 1)[0]
+            resolved = self.intel.resolve_symbol(name)
+            parent = self.intel.resolve_symbol(name.rsplit(".", 1)[0]) if "." in name else None
+            wanted.update(q for q in (resolved, parent) if q)
+        wanted.update(ref["symbol"] for ref in cand.notes.get("validated_source_references", []))
+        bundled = {item["id"] for item in bundle.get("symbols", [])}
+        for symbol_id in sorted(wanted - bundled):
+            indexed = self.intel.symbols.get(symbol_id)
+            if indexed:
+                text = self.intel.snapshot.lines(indexed["path"], indexed["start_line"], indexed["end_line"])
+                bundle["symbols"].append({"id": symbol_id, "path": indexed["path"],
+                    "lines": [indexed["start_line"], indexed["end_line"]], "representation": "full_source",
+                    "text": text, "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    "signature": indexed.get("signature"), "is_public": indexed.get("is_public", False)})
+        bundle["symbols"].sort(key=lambda item: item["id"])
         diagnostics = None
         for attempt in range(1, self.s.repair_limit + 2):
             t0 = time.monotonic()
@@ -345,6 +473,75 @@ class GenerationRun:
                                 cap=8000 if is_ollama else 30000)
         bundle = self.intel.context(query=spec["title"] + " " + spec["required_behaviour"],
                                     max_chars=2400 if is_ollama else self.s.context_chars // 2)
+        # Ensure the implementation stage receives host IDs for the candidate's own evidence and
+        # public interface symbols, even when generic semantic retrieval ranked them lower.
+        selected = {ref["symbol"] for ref in refs}
+        resolver = getattr(self.intel, "resolve_symbol", None)
+        if resolver:
+            for item in spec.get("public_interface", []):
+                interface_name = item["name"].split(":", 1)[0]
+                resolved = resolver(interface_name)
+                if resolved:
+                    selected.add(resolved)
+                else:
+                    owner_name, _, leaf = interface_name.rpartition(".")
+                    owner = resolver(owner_name) if owner_name else None
+                    selected.add(f"{owner}.{leaf}" if owner else interface_name.removeprefix("click.")
+                                 if interface_name.startswith("click.") else interface_name)
+        # Replace retrieval summaries with exact indexed AST symbols for every authorized target.
+        # The implementation model needs the true callable owner, signature, kind and source.
+        selected_symbols = []
+        for symbol_id in sorted(selected):
+            indexed = self.intel.symbols.get(symbol_id)
+            if indexed and indexed["path"] in files:
+                text = self.intel.snapshot.lines(indexed["path"], indexed["start_line"], indexed["end_line"])
+                symbol = {"id": symbol_id, "path": indexed["path"],
+                    "lines": [indexed["start_line"], indexed["end_line"]], "representation": "full_source",
+                    "text": text, "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    "signature": indexed.get("signature"), "is_public": indexed.get("is_public", False),
+                    "indexed_kind": indexed.get("kind")}
+                symbol.update(symbol_edit_contract(symbol))
+                selected_symbols.append(symbol)
+        bundle["symbols"] = selected_symbols
+        bundle["related"] = [{"id": member["id"], "signature": member.get("signature"),
+                               "lines": [member["start_line"], member["end_line"]]}
+                              for q in sorted(selected) if q in self.intel.symbols
+                              for member in self.intel.members(q)[:12]]
+        relevant_docs = sorted({doc_id for q in selected for doc_id, _ in self.intel.symbol_docs.get(q, [])})
+        bundle["documentation"] = []
+        for doc_id in relevant_docs[:8]:
+            section = self.intel.sections[doc_id]
+            bundle["documentation"].append({"id": doc_id, "path": section["path"],
+                "title": section["title"], "lines": [section["start_line"], section["own_end_line"]],
+                "text": self.intel.snapshot.lines(section["path"], section["start_line"],
+                                                   min(section["own_end_line"], section["start_line"] + 24))})
+        modules = {self.intel.symbols[q]["module"] for q in selected if q in self.intel.symbols}
+        dependency = getattr(self.intel, "dependency", {})
+        bundle["implementation_dependencies"] = {
+            "static_references": [r for r in dependency.get("references", [])
+                                  if r["source"] in selected or r["target"] in selected][:24],
+            "inheritance": [e for e in dependency.get("inheritance", [])
+                            if e["class"] in selected or e.get("resolved") in selected],
+            "module_imports": [e for e in dependency.get("module_imports", [])
+                               if e["source"] in modules or e["target"] in modules][:24],
+            "public_names": sorted(name for name, target in getattr(self.intel, "public_api", {}).items()
+                                    if target in selected),
+        }
+        bundle["_allowed_symbol_ids"] = [evidence_id("symbol", q) for q in sorted(selected)]
+        bundle["_allowed_symbol_names"] = sorted(selected)
+        bundle["implementation_contract"] = [{
+            "interface_name": item["name"], "signature": item["signature"],
+            "description": item["description"],
+            "callable": item["name"].split(":", 1)[0] if ":" in item["name"] else item["name"],
+            "added_parameter": ((next((host_item.get("parameter_contract") for host_item in
+                                         spec.get("host_contract", {}).get("public_interface", [])
+                                         if host_item["name"] == item["name"]), None) or {}).get("name") or
+                                (_parameter_contract(item, cand.proposal) or {}).get("name")),
+            "parameter_contract": (next((host_item.get("parameter_contract") for host_item in
+                                           spec.get("host_contract", {}).get("public_interface", [])
+                                           if host_item["name"] == item["name"]), None) or
+                                   _parameter_contract(item, cand.proposal)),
+        } for item in spec.get("public_interface", [])]
         diagnostics, disclosed = None, []
         while cand.solution_attempts < self.s.repair_limit + 1:
             cand.solution_attempts += 1
@@ -353,9 +550,18 @@ class GenerationRun:
             t0 = time.monotonic()
             self.rec.write_json(f"{adir}/context_inputs.json", {
                 "spec_sha256": cand.spec_sha256, "tests_visible": False, "files_excerpted": sorted(files),
-                "bundle_items": {"symbols": [s["id"] for s in bundle["symbols"]]},
+                "bundle_items": {"symbols": [{"id": s["id"], "path": s["path"], "lines": s["lines"],
+                                                "signature": s.get("signature"),
+                                                "ast_kind": s.get("ast_kind"),
+                                                "ast_signature": s.get("ast_signature"),
+                                                "permitted_operations": s.get("permitted_operations", []),
+                                                "text_sha256": s.get("text_sha256")}
+                                               for s in bundle["symbols"]],
+                                 "documentation": [d["id"] for d in bundle["documentation"]],
+                                 "dependency_evidence": bundle["implementation_dependencies"]},
                 "test_information_disclosed": disclosed})
-            outcome = self._solution_attempt(cand, spec, files, bundle, filename, source, ids, adir, diagnostics)
+            outcome = self._solution_attempt(cand, spec, files, bundle, filename, source, ids, adir, diagnostics,
+                                             criteria_mapping=mapping)
             self._timed(cand, f"solution_attempt{attempt}", t0)
             if outcome["ok"]:
                 break
@@ -372,7 +578,8 @@ class GenerationRun:
                                               f"{cand.solution_attempts} attempts")
         self._package_and_verify(cand, instruction, filename, source, ids, mapping, outcome["patch"])
 
-    def _solution_attempt(self, cand, spec, files, bundle, filename, source, ids, adir, diagnostics) -> dict:
+    def _solution_attempt(self, cand, spec, files, bundle, filename, source, ids, adir, diagnostics,
+                          criteria_mapping=None) -> dict:
         try:
             reply, _, edits_sha = generate_edits(spec, files, bundle, self.client, diagnostics)
         except LLMError as exc:
@@ -380,19 +587,51 @@ class GenerationRun:
                 raise
             return {"ok": False, "category": STRUCTURED_RESPONSE, "diagnostics": str(exc)[-1500:], "disclosed": []}
         self.rec.write_json(f"{adir}/edits.json", reply)
+        prior_hashes = cand.notes.setdefault("implementation_edit_hashes", [])
+        if edits_sha in prior_hashes:
+            message = "identical implementation edit repeated; request a materially different correction"
+            result = {"ok": False, "category": "repeated_patch", "edits_sha256": edits_sha, "error": message,
+                      "stages": {"static_patch": "FAIL", "feature_tests": "NOT_RUN",
+                                 "targeted_regressions": "NOT_RUN", "full_regressions": "NOT_RUN"}}
+            self.rec.write_json(f"{adir}/result.json", result)
+            return {"ok": False, "category": PATCH_FAILURE, "disclosed": [], "diagnostics": message}
+        prior_hashes.append(edits_sha)
         ws_root = Path(tempfile.mkdtemp(prefix="act-ws-"))
         ws = None
         try:
             ws = Workspace.create(self.cfg.repository_path, self.baseline.base_commit, ws_root / "repo")
             try:
+                symbol_map = {}
+                for item in bundle.get("symbols", []):
+                    indexed = self.intel.symbols.get(item["id"])
+                    if not indexed or indexed["path"] not in files:
+                        continue
+                    start, end = item["lines"]
+                    original = self.intel.snapshot.lines(indexed["path"], start, end)
+                    symbol_map[evidence_id("symbol", item["id"])] = {
+                        "id": item["id"], "name": indexed["name"], "path": indexed["path"],
+                        "kind": indexed.get("kind"), "signature": indexed.get("signature"),
+                        "text": item.get("text", ""),
+                        "lines": [start, end], "sha256": hashlib.sha256(original.encode("utf-8")).hexdigest()}
                 ws.apply(reply["edits"], max_changed_files=self.s.max_changed_files,
-                         max_implementation_bytes=self.s.max_implementation_bytes)
+                         max_implementation_bytes=self.s.max_implementation_bytes, symbols=symbol_map,
+                         allowed_files=set(files))
                 patch, changed = ws.diff(max_changed_files=self.s.max_changed_files,
-                                         max_implementation_bytes=self.s.max_implementation_bytes)
+                                         max_implementation_bytes=self.s.max_implementation_bytes,
+                                         allowed_symbols=set(bundle.get("_allowed_symbol_names", [])),
+                                         max_changed_symbols=self.s.max_changed_symbols)
             except EditError as exc:
-                self.rec.write_json(f"{adir}/result.json", {"ok": False, "category": PATCH_FAILURE, "error": str(exc)})
+                selected_symbols = [f"{sid} ({record.get('kind') or 'indexed symbol'}: {record['id']})"
+                                    for sid, record in symbol_map.items()]
+                self.rec.write_json(f"{adir}/result.json", {"ok": False, "category": PATCH_FAILURE, "error": str(exc),
+                    "stages": {"static_patch": "FAIL", "feature_tests": "NOT_RUN",
+                               "targeted_regressions": "NOT_RUN", "full_regressions": "NOT_RUN"}})
                 return {"ok": False, "category": PATCH_FAILURE, "disclosed": [],
-                        "diagnostics": f"Your edits could not be applied: {exc}. Copy `search` text exactly."}
+                        "diagnostics": (f"Host patch validation failed: {exc}. The selected host symbols are: "
+                                        f"{'; '.join(selected_symbols)}. `replace_function_body` only accepts a "
+                                        "function or method symbol; do not target a class as if it were a callable. "
+                                        "Use an edit operation supported by the actual symbol kind, keep the change "
+                                        "inside the frozen public interface, and do not change unrelated symbols.")}
             patch_sha = sha256_json(patch)
             self.rec.write_text(f"{adir}/feature.patch", patch)
             tdir = ws_root / "tests"
@@ -400,32 +639,86 @@ class GenerationRun:
             (tdir / filename).write_text(source, encoding="utf-8", newline="\n")
             src = ws.path / "src" / "click"
             feature = self.sandbox.run_feature(tdir, ws_root / "out-feature", src)
-            regression = self.sandbox.run_regression(ws_root / "out-regression", src)
+            failing = {i: feature.outcomes.get(i, "not_run") for i in ids if feature.outcomes.get(i) != "passed"}
+            stages = {"static_patch": "PASS", "feature_tests": "PASS" if not failing else "FAIL",
+                      "targeted_regressions": "NOT_RUN", "full_regressions": "NOT_RUN"}
+            targeted_ids = set()
+            selected_symbols = {edit.get("symbol_id") for edit in reply["edits"] if edit.get("symbol_id")}
+            for sid in selected_symbols:
+                record = symbol_map.get(sid)
+                if record:
+                    targeted_ids.update(node for node, _ in self.intel.symbol_tests.get(record["id"], []))
+            if not targeted_ids:
+                changed_paths = set(changed)
+                module_symbols = {q for q, entry in self.intel.symbols.items() if entry["path"] in changed_paths}
+                targeted_ids.update(node for q in module_symbols for node, _ in self.intel.symbol_tests.get(q, []))
+            targeted_ids = sorted(targeted_ids & set(self.baseline.passed_test_ids))[:50]
+            targeted = full = None
+            # Stop after the first failed mandatory stage. Feature-test failures are the most useful,
+            # smallest repair signal and make existing regression execution unnecessary.
+            if not failing and targeted_ids:
+                targeted = self.sandbox.run_regression(ws_root / "out-targeted", src, targeted_ids)
+                target_broken = {i: targeted.outcomes.get(i, "not_run") for i in targeted_ids
+                                 if targeted.outcomes.get(i) != "passed"}
+                stages["targeted_regressions"] = "FAIL" if target_broken else "PASS"
+            elif not failing:
+                target_broken = {}
+                stages["targeted_regressions"] = "NOT_APPLICABLE"
+            else:
+                target_broken = {}
+            if not failing and not target_broken:
+                full = self.sandbox.run_regression(ws_root / "out-regression", src)
+                p2p = set(self.baseline.passed_test_ids)
+                broken = {i: full.outcomes.get(i, "not_run") for i in sorted(p2p)
+                          if full.outcomes.get(i) != "passed"}
+                stages["full_regressions"] = "FAIL" if broken else "PASS"
+            else:
+                broken = target_broken
         finally:
             if ws is not None:
                 ws.close()
             shutil.rmtree(ws_root, ignore_errors=True)
-        failing = {i: feature.outcomes.get(i, "not_run") for i in ids if feature.outcomes.get(i) != "passed"}
-        p2p = set(self.baseline.passed_test_ids)
-        broken = {i: regression.outcomes.get(i, "not_run") for i in sorted(p2p)
-                  if regression.outcomes.get(i) != "passed"}
         result = {"ok": not failing and not broken, "changed_files": changed, "patch_sha256": patch_sha,
                   "edits_sha256": edits_sha, "feature_outcomes": feature.outcomes,
                   "regression_not_passing": dict(list(broken.items())[:50]),
-                  "regression_not_passing_count": len(broken), "executed_in": "docker sandbox (--network none)"}
+                  "regression_not_passing_count": len(broken), "targeted_regression_ids": targeted_ids,
+                  "stages": stages, "executed_in": "docker sandbox (--network none)"}
         self.rec.write_json(f"{adir}/result.json", result)
         if result["ok"]:
             cand.patch_sha256 = patch_sha
             self._move(cand, SOLUTION_GENERATED, "patch applies; feature and regression tests pass in sandbox",
                        patch_sha256=patch_sha, changed_files=changed)
             return {"ok": True, "patch": patch}
-        disclosed = [f"feature failure: {i} ({o}): {feature.messages.get(i, '')[:200]}" for i, o in failing.items()]
-        disclosed += [f"regression failure: {i} ({o}): {regression.messages.get(i, '')[:200]}"
-                      for i, o in list(broken.items())[:10]]
-        category = REGRESSION_FAILURE if broken and not failing else ORACLE_FAILURE
+        changed_symbol_names = sorted(symbol_map[sid]["id"] for sid in selected_symbols if sid in symbol_map)
+        disclosed = []
+        if failing:
+            reverse = {test: ac for ac, tests in (criteria_mapping or {}).items() for test in tests}
+            for node_id, outcome in failing.items():
+                ac = reverse.get(node_id.split("::")[-1]) or reverse.get(node_id)
+                label = f"{ac}: " if ac else ""
+                disclosed.append(f"feature {label}{node_id} ({outcome}): {feature.messages.get(node_id, '')[:260]}")
+            category = ORACLE_FAILURE
+        else:
+            grouped = {}
+            for node_id, outcome in broken.items():
+                module = node_id.split("::", 1)[0]
+                grouped.setdefault(module, []).append((node_id, outcome))
+            for module, cases in sorted(grouped.items(), key=lambda x: (-len(x[1]), x[0]))[:6]:
+                disclosed.append(f"regression module {module}: {len(cases)} failures; " +
+                                 ", ".join(node for node, _ in cases[:2]))
+            if targeted and hasattr(targeted, "messages"):
+                message_map = targeted.messages if stages["full_regressions"] == "NOT_RUN" else full.messages
+            else:
+                message_map = full.messages if full else {}
+            if broken:
+                sample = next(iter(broken))
+                if message_map.get(sample):
+                    disclosed.append(f"sample failure: {sample}: {message_map[sample][:260]}")
+            if changed_symbol_names:
+                disclosed.append("affected implementation symbols: " + ", ".join(changed_symbol_names[:8]))
+            category = REGRESSION_FAILURE
         if len(broken) > 200:
-            disclosed = disclosed[:5] + [f"{len(broken)} regression tests failed: the change likely breaks import "
-                                         "or core behaviour"]
+            disclosed = disclosed[:6] + [f"{len(broken)} regression tests failed; likely a broad shared-behaviour change"]
         return {"ok": False, "category": category, "disclosed": disclosed,
                 "diagnostics": "Failing checks after applying your edits:\n" + "\n".join(disclosed)}
 
@@ -694,12 +987,15 @@ class _DeadlineClient:
             self._client.settings = original
 
 
-def load_previous(run_dir: Path, *, revisit_rejected: bool = False) -> tuple[list[Candidate], GenerationSettings]:
+def load_previous(run_dir: Path, *, revisit_rejected: bool = False,
+                  candidate_id: str | None = None) -> tuple[list[Candidate], GenerationSettings]:
     state = json.loads((Path(run_dir) / "generation" / "state.json").read_text(encoding="utf-8"))
     settings = GenerationSettings(**state["settings"])
     candidates = []
     for data in state["candidates"]:
         cand = Candidate.from_json(data)
+        if candidate_id and cand.id != candidate_id:
+            continue
         was_rejected = cand.state in (REJECTED, "REJECTED_SEMANTIC", "REJECTED_MECHANICAL", MUTATION_FAIL)
         should_restart = cand.state not in TERMINAL and cand.state != SCREENED
         should_restart = should_restart or (revisit_rejected and was_rejected)
@@ -714,4 +1010,9 @@ def load_previous(run_dir: Path, *, revisit_rejected: bool = False) -> tuple[lis
             cand.spec_sha256 = cand.tests_sha256 = cand.patch_sha256 = cand.task_id = cand.package_digest = None
             cand.test_attempts = cand.solution_attempts = 0
         candidates.append(cand)
+    if candidate_id and not candidates:
+        raise ValueError(f"candidate {candidate_id!r} was not found in the previous run")
+    if candidate_id and revisit_rejected and candidates[0].state not in (SCREENED,):
+        if candidates[0].state not in (REJECTED, "REJECTED_SEMANTIC", "REJECTED_MECHANICAL", MUTATION_FAIL):
+            raise ValueError("--revisit-rejected requires a rejected candidate")
     return candidates, settings

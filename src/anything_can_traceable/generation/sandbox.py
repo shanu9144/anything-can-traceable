@@ -86,12 +86,17 @@ class Sandbox:
                         workdir="/gen/tests")
         return self._result(rec, out_dir / "junit.xml")
 
-    def run_regression(self, out_dir: Path, src_click: Path) -> TestRun:
+    def run_regression(self, out_dir: Path, src_click: Path, test_ids: list[str] | None = None) -> TestRun:
         out_dir.mkdir(parents=True, exist_ok=True)
         out_dir.chmod(0o777)
+        command = ["python", "-m", "pytest", "-p", "no:cacheprovider", "-q", "--basetemp=/tmp/act-reg",
+                   "--junitxml=/gen/out/regression.xml", "-o", "junit_family=xunit2"]
+        if test_ids is not None:
+            if not test_ids:
+                return TestRun(0, "not_run", {}, {}, "no related baseline tests", "")
+            command.extend(test_ids)
         rec = self._run([(out_dir, "/gen/out", False), (src_click, "/work/repo/src/click", True)],
-                        ["python", "-m", "pytest", "-p", "no:cacheprovider", "-q", "--basetemp=/tmp/act-reg",
-                         "--junitxml=/gen/out/regression.xml", "-o", "junit_family=xunit2"], workdir="/work/repo")
+                        command, workdir="/work/repo")
         return self._result(rec, out_dir / "regression.xml")
 
     @staticmethod

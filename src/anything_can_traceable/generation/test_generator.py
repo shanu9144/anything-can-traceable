@@ -7,7 +7,10 @@ import re
 import sys
 
 from ..llm import prompts
-from ..llm.schemas import TESTS_SCHEMA, SchemaError
+from ..llm.schemas import TESTS_SCHEMA, TEST_PLAN_SCHEMA, SchemaError
+from ..intelligence.ast_index import module_name
+from . import test_dsl
+from .identifiers import evidence_id
 from ..verification.verifier import BROKEN_TEST_ERRORS
 
 FORBIDDEN_MODULES = {"socket", "subprocess", "urllib", "http", "requests", "ftplib", "smtplib", "ssl", "ctypes",
@@ -41,7 +44,7 @@ def static_check(filename: str, source: str, mapping: dict, spec: dict, baseline
     imports = {a.asname or a.name.split('.')[0] for n in ast.walk(tree)
                if isinstance(n, ast.Import) for a in n.names}
     imports |= {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
-    builtins = set(dir(__builtins__)) if isinstance(__builtins__, dict) else set(dir(__builtins__))
+    builtins = set(__builtins__) if isinstance(__builtins__, dict) else set(dir(__builtins__))
     allowed_fixtures = {"tmp_path", "tmp_path_factory", "monkeypatch", "capsys", "capfd", "caplog", "recwarn"}
     for fn in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                and n.name.startswith("test_")):
@@ -104,14 +107,20 @@ def baseline_failure_problems(ids: list[str], outcomes: dict[str, str], messages
 
 def source_from_reply(reply: str) -> str:
     text = reply.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-    return text + "\n"
+    fences = list(re.finditer(r"```(?:python|py)?\s*\n(.*?)```", text, re.IGNORECASE | re.DOTALL))
+    if fences:
+        if len(fences) != 1:
+            raise SchemaError("reply must contain exactly one Python code fence")
+        text = fences[0].group(1).strip()
+    elif text.startswith("```"):
+        raise SchemaError("reply contains an unterminated Python code fence")
+    source = text + "\n"
+    try:
+        tree = ast.parse(source)
+        compile(tree, "<generated-tests>", "exec")
+    except SyntaxError as exc:
+        raise SchemaError(f"syntax error: {exc.msg} at line {exc.lineno}") from exc
+    return source
 
 
 def criteria_from_source(source: str, spec: dict) -> dict[str, list[str]]:
@@ -161,17 +170,41 @@ def test_filename(spec: dict) -> str:
     return f"test_{slug}.py"
 
 
+def relevant_test_symbols(bundle: dict, spec: dict) -> dict[str, dict]:
+    """Expose only public baseline symbols named by, or enclosing, the frozen public interface."""
+    interface_parts = {part for item in spec.get("public_interface", [])
+                       for part in re.split(r"[^A-Za-z0-9_]+", item.get("name", "")) if part}
+    # Parent classes are useful construction targets for a newly requested method.
+    relevant = {}
+    for symbol in bundle.get("symbols", []):
+        if not symbol.get("is_public", True):
+            continue
+        components = set(symbol["id"].split("."))
+        if components & interface_parts:
+            ref = evidence_id("symbol", symbol["id"])
+            relevant[ref] = symbol
+    return relevant
+
+
 def generate_tests(spec: dict, bundle: dict, client, baseline_names, diagnostics: str | None = None):
     if client.settings.provider == "ollama":
-        source_reply, records = client.complete_json("tests", prompts.tests_code(spec, bundle, diagnostics), None)
-        source = source_from_reply(source_reply)
-        reply = {"filename": test_filename(spec), "source": source,
-                 "criteria_mapping": criteria_from_source(source, spec)}
+        refs = relevant_test_symbols(bundle, spec)
+        symbols = {ref: {"id": s["id"], "module": module_name(s["path"]) or "click",
+                         "qualname": s["id"]} for ref, s in refs.items()}
+        model_bundle = dict(bundle)
+        model_bundle["symbols"] = [{**s, "id": ref} for ref, s in refs.items()]
+        def check(plan):
+            test_dsl.validate_plan(plan, {a["id"] for a in spec["acceptance_criteria"]}, set(symbols))
+        plan, records = client.complete_json("test_plan", prompts.test_plan(spec, model_bundle, diagnostics),
+                                              TEST_PLAN_SCHEMA, check)
+        source, mapping = test_dsl.compile_plan(plan, spec, symbols)
+        reply = {"filename": test_filename(spec), "source": source, "criteria_mapping": mapping}
         problems = static_check(reply["filename"], source, reply["criteria_mapping"], spec, baseline_names)
         if problems:
             raise SchemaError("; ".join(problems[:8]))
         return reply, records
     def check(reply):
+        reply["source"] = source_from_reply(reply["source"])
         problems = static_check(reply["filename"], reply["source"], reply["criteria_mapping"], spec, baseline_names)
         if problems:
             raise SchemaError("; ".join(problems[:8]))
