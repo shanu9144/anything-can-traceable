@@ -120,8 +120,11 @@ The Experiential key stays in `.env` but is unused; the OpenRouter key stays in 
 
 ## D27: Reasoning budget
 The first real run (`runs/20261206T095153Z-a8e72543`, stopped) returned empty replies because the model spent all
-8000 output tokens on hidden reasoning. `reasoning_effort = "low"` with exclusion and `max_output_tokens = 16000`
-fixed this, and the client now reports the condition explicitly.
+8000 output tokens on hidden reasoning. `reasoning_effort = "low"` with exclusion and a larger output budget fixed
+that run, and the client reports this condition explicitly. A later OpenRouter/free trial still exhausted the
+constrained profile's 2,500-token specification budget and failed reference generation under the standard profile;
+see [prototype status](prototype-status.md) for the sealed runs. The free route passed a minimal structured probe and
+did not return a rate-limit error during these attempts.
 
 ## D28: Sandbox pre-checks before Harbor
 Generated tests and patches are first run in the Phase 0 image with `--network none`, so model mistakes are found in

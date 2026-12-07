@@ -250,9 +250,10 @@ fixtures can be audited for demonstration but are excluded from generated-task c
 uses the orchestrator-owned `apply_audit_result` bridge after mechanical verification and any configured mandatory
 mutation policy. The standalone `audit` command remains available for existing verification runs.
 
-The configured prototype uses `qwen3.5:4b` for both generation identity and audit, so its mode is `SAME_MODEL` with a
-fresh context. Same-model review is not cross-model independence. See [prototype status](prototype-status.md) for
-the actual audit result and known response-quality limitation.
+The configured prototype uses OpenRouter `openrouter/free` for generation and local Ollama `qwen3:8b` for auditing,
+so completed audits are labelled `CROSS_MODEL`. The 8B model passed a local smoke check, but its full per-dimension
+fixture audit did not finish within ten minutes on the current WSL host. See [prototype status](prototype-status.md)
+for current execution results and limits.
 
 ## Phase 5: integrated production workflow
 

@@ -1,0 +1,59 @@
+# Local-only WSL configuration for bounded generation and verification.
+# Both generation and review use the installed Ollama model; audit evidence is SAME_MODEL.
+
+[repository]
+url = "https://github.com/pallets/click.git"
+path = "../repositories/click"
+release_tag = "8.5.1"
+baseline_sha = "cf19179e8e2fd54c601378cec9e0d21bb12b6fb1"
+
+[output]
+runs_dir = "../runs"
+
+[verification]
+baseline_run = "../runs/20261206T074828Z-ecaf5279"
+harbor_timeout_seconds = 3600
+keep_environments = true
+
+[intelligence]
+cache_dir = "../cache/intelligence"
+capabilities_file = ""
+upstream_enabled = true
+upstream_ref = "main"
+max_context_chars = 12000
+
+[llm]
+provider = "ollama"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen3:8b"
+timeout_seconds = 600
+max_retries = 1
+max_output_tokens = 2500
+temperature = 0.2
+request_budget = 24
+
+[generation]
+profile = "constrained"
+deadline_seconds = 3600
+model_request_budget = 24
+
+[mutation]
+enabled = true
+required_for_publication = false
+attempts = 8
+min_score = 0.60
+timeout_seconds = 900
+
+[publication]
+require_semantic_audit = true
+
+[auditor]
+enabled = true
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "qwen3:8b"
+timeout = 600
+retry_limit = 0
+max_context_size = 12000
+require_distinct_model = false
+evaluation_mode = "full"

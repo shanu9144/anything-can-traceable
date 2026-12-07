@@ -212,7 +212,7 @@ class LLMClient:
                 if self.settings.reasoning_effort:
                     payload["reasoning_effort"] = self.settings.reasoning_effort
                 url = f"{self.endpoint.base_url}/chat/completions"
-            headers = {"Content-Type": "application/json"}
+            headers = {"Content-Type": "application/json", "User-Agent": "anything-can-traceable/0.0.1"}
             if self._secret:
                 headers["Authorization"] = f"Bearer {self._secret}"
             request_json = json.dumps(conversation, ensure_ascii=False)

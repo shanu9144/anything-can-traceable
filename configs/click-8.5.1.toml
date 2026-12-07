@@ -22,12 +22,10 @@ upstream_ref = "main"
 max_context_chars = 12000
 
 [llm]
-# Local Ollama in WSL. No API key is needed, and inference stays on this machine.
+# Local Ollama model for generation; no remote API key or external data transfer.
 provider = "ollama"
 base_url = "http://127.0.0.1:11434/v1"
-model = "qwen3.5:4b"
-auth_env_var = ""
-env_file = "../.env"
+model = "qwen3:8b"
 timeout_seconds = 600
 max_retries = 2
 max_output_tokens = 4000
@@ -51,12 +49,12 @@ timeout_seconds = 900
 require_semantic_audit = true
 
 [auditor]
-# Explicit same-model mode is a prototype fallback; results are labelled SAME_MODEL, never cross-model.
+# Local Qwen3 8B reviewer; SAME_MODEL mode is suitable for development only.
 enabled = true
 provider = "ollama"
 endpoint = "http://127.0.0.1:11434/v1"
-model = "qwen3.5:4b"
-api_key_env = "AUDITOR_API_KEY"
+model = "qwen3:8b"
+api_key_env = "LLM_API_KEY"
 timeout = 600
 retry_limit = 1
 max_context_size = 12000

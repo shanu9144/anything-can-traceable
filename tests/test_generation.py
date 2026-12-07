@@ -81,7 +81,7 @@ def test_request_shape_has_no_openrouter_only_fields_and_records_cost(tmp_path):
     client.complete_json("s", [{"role": "user", "content": "q"}], SCHEMA)
     url, headers, payload = t.requests[0]
     assert url == "https://openrouter.ai/api/v1/chat/completions"
-    assert set(headers) == {"Content-Type", "Authorization"}
+    assert set(headers) == {"Content-Type", "Authorization", "User-Agent"}
     assert payload["reasoning_effort"] == "low"
     assert not {"reasoning", "provider", "transforms", "route", "models", "plugins", "usage"} & set(payload)
     assert records[0].cost_usd == 0.0 and records[0].gateway_request_id == "req-abc"
@@ -320,6 +320,20 @@ def test_static_check_requires_full_criteria_mapping():
     problems = test_generator.static_check("test_q.py", GOOD_TESTS, {"AC1": ["test_quiet_suppresses"]}, SPEC,
                                            lambda n: n)
     assert any("AC2" in p for p in problems)
+
+
+def test_static_check_rejects_unknown_fixtures_and_undefined_names():
+    source = "def test_x(group_class):\n    return click.Group\n"
+    problems = test_generator.static_check("test_x.py", source, {"AC1": ["test_x"], "AC2": ["test_x"]},
+                                           SPEC, lambda n: n)
+    assert any("unknown pytest fixture 'group_class'" in p for p in problems), problems
+    assert any("undefined name 'click'" in p for p in problems), problems
+
+
+def test_static_check_accepts_defined_local_names_and_builtin_fixtures():
+    source = "import click\ndef test_x(tmp_path):\n    value = click.Group\n    assert value\n"
+    assert test_generator.static_check("test_x.py", source, {"AC1": ["test_x"], "AC2": ["test_x"]},
+                                       SPEC, lambda n: n) == []
 
 
 def test_baseline_failure_classification():

@@ -35,6 +35,26 @@ def static_check(filename: str, source: str, mapping: dict, spec: dict, baseline
         problems.append("no test functions")
     if len(tests) != len(set(tests)):
         problems.append("duplicate test function names")
+    # Catch the two common model failures before spending Docker/model time: unresolved test
+    # parameters (pytest interprets these as fixture names) and names used without imports.
+    declared = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+    imports = {a.asname or a.name.split('.')[0] for n in ast.walk(tree)
+               if isinstance(n, ast.Import) for a in n.names}
+    imports |= {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+    builtins = set(dir(__builtins__)) if isinstance(__builtins__, dict) else set(dir(__builtins__))
+    allowed_fixtures = {"tmp_path", "tmp_path_factory", "monkeypatch", "capsys", "capfd", "caplog", "recwarn"}
+    for fn in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+               and n.name.startswith("test_")):
+        for arg in fn.args.args + fn.args.kwonlyargs:
+            if arg.arg not in allowed_fixtures and arg.arg not in declared:
+                problems.append(f"unknown pytest fixture {arg.arg!r} in {fn.name}; use a built-in fixture or define it")
+    loaded = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    assigned = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    arguments = {a.arg for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 for a in n.args.args + n.args.kwonlyargs}
+    defined = declared | imports | builtins | assigned | arguments | {"pytest"}
+    for name in sorted(loaded - defined):
+        problems.append(f"undefined name {name!r}; add a module import or define it before use")
     stdlib = set(sys.stdlib_module_names)
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):

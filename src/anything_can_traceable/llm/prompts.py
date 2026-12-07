@@ -111,6 +111,11 @@ Rules:
 - Immediately before each `test_...` function, add exactly one comment: `# Covers: AC1` or
   `# Covers: AC1, AC2`. After `# Covers:` use only exact IDs from this list, never descriptions: {criteria}.
 - No network, credentials, subprocess, socket, http/urllib, os.system, eval/exec, or writes outside tmp_path.
+- Test function parameters are pytest fixture names. Use only these built-in fixtures: tmp_path, tmp_path_factory,
+  monkeypatch, capsys, capfd, caplog, recwarn. Do not invent fixtures such as `group_class` or `cmd`.
+- Every non-builtin name must be imported or defined in this module. Use `import click` before referring to `click`.
+- Before returning, check every AC has a test, every test has its exact `# Covers:` comment, imports resolve, and
+  no test function requests an undefined fixture.
 - Do not import the new API at module level; access it inside test functions so baseline collection succeeds.
 - Every test must fail on baseline because the feature is absent, except a test deliberately checking a listed
   backward-compatibility rule. Do not include vacuous tests that already pass without testing the new behaviour.
@@ -122,6 +127,9 @@ Specification:
 Short baseline excerpts:
 {_bundle_text(bundle, include_tests=True, max_chars=3500)}
 {('Previous diagnostics to fix:' + chr(10) + diagnostics) if diagnostics else ''}
+If diagnostics name an undefined pytest fixture, remove that parameter and construct the object in the test or use a
+listed built-in fixture. If diagnostics name an undefined name, add the required import or definition. If an AC is
+uncovered, add a focused behavior test for it; do not claim coverage by renaming or duplicating an unrelated test.
 """
     return [{"role": "system", "content": "You return only a complete, syntactically valid Python module."},
             {"role": "user", "content": user}]
